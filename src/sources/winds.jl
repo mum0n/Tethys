@@ -36,9 +36,10 @@ function fetch_open_meteo_winds(;
     lon_range::Tuple{Real, Real},
     lat_range::Tuple{Real, Real},
     time_iso::AbstractString = "2023-06-01T00:00:00Z",
+    end_time_iso::AbstractString = time_iso,
     output_path::AbstractString = joinpath("inputs", "wind.zarr"),
     # Backend follows the path's extension, not a fixed `:zarr`. A caller that names a `.nc`
-    # destination gets NetCDF; `nothing` lets `geosave`/`geoload` infer it. Defaulting to
+    # destination gets NetCDF; `nothing` lets `save_dataset`/`load_dataset` infer it. Defaulting to
     # `:zarr` regardless wrote a Zarr store to a `.nc` path, which a later NetCDF read then
     # opened as a directory and failed with "Permission denied".
     backend = nothing,
@@ -47,23 +48,24 @@ function fetch_open_meteo_winds(;
 )
     if !force && is_cached(output_path)
         verbose && println("Using cached wind forcing at $(output_path)")
-        return geoload(output_path; backend = backend)
+        return load_dataset(output_path; backend = backend)
     end
 
     mkpath(dirname(output_path))
     date_str = split(time_iso, "T")[1]
+    end_date_str = split(end_time_iso, "T")[1]
     clat = 0.5 * (lat_range[1] + lat_range[2])
     clon = 0.5 * (lon_range[1] + lon_range[2])
 
     # Build Open-Meteo API URL
     url = "https://archive-api.open-meteo.com/v1/archive?" *
           "latitude=$(clat)&longitude=$(clon)&start_date=$(date_str)&" *
-          "end_date=$(date_str)&" *
+          "end_date=$(end_date_str)&" *
           "hourly=wind_speed_10m,wind_direction_10m,temperature_2m,surface_pressure," *
           "relative_humidity_2m,cloud_cover,shortwave_radiation&" *
           "wind_speed_unit=ms"
 
-    verbose && println("Requesting Open-Meteo ERA5 reanalysis winds for $(date_str)...")
+    verbose && println("Requesting Open-Meteo ERA5 reanalysis winds for $(date_str) to $(end_date_str)...")
     # One downloader for the whole package: project-local scratch, .part -> atomic move,
     # retries, and a final error that names the URL.
     scratch = joinpath(dirname(output_path), ".open-meteo-$(date_str).json")
@@ -185,19 +187,19 @@ function fetch_open_meteo_winds(;
               wind_attrs),
         nothing, output_path)
 
-    geosave(output_path, ds; backend = backend, overwrite = force)
+    save_dataset(output_path, ds; backend = backend, overwrite = force)
     verbose && println("Successfully saved winds to: $(output_path)")
     return ds
 end
 
 """
-    load_wind_stress_geodata(filepath::AbstractString) -> NamedTuple
+    load_wind_stress(filepath::AbstractString) -> NamedTuple
 
 Read wind stress from a Tethys wind file.
 Returns (tau_x, tau_y, tau_max, speed10_rms) where stresses are domain means.
 """
-function load_wind_stress_geodata(filepath::AbstractString)
-    ds = geoload(filepath)
+function load_wind_stress(filepath::AbstractString)
+    ds = load_dataset(filepath)
     haskey(ds.variables, "tau_x") || error("Wind file has no tau_x variable")
     
     tx = Float64.(ds.variables["tau_x"].data)
@@ -265,15 +267,15 @@ function wind_speed_from_stress(tau::Real; ρ_air::Real = 1.225, ρ_water::Real 
 end
 
 """
-    build_bulk_surface_flux_geodata(wind_file::AbstractString; albedo=0.06) -> Tuple
+    build_bulk_surface_flux(wind_file::AbstractString; albedo=0.06) -> Tuple
 
 Read a surface-wind GeoDataset and return (tau_x_array, tau_y_array, heat_flux_function).
 
 Returns raw arrays and a heat_flux function that computes flux at (x, y, t, T_surf).
 The heat_flux function signature: (x, y, t, T_surf) -> flux [W/m²]
 """
-function build_bulk_surface_flux_geodata(wind_file::AbstractString; albedo::Real = 0.06)
-    ds = geoload(wind_file)
+function build_bulk_surface_flux(wind_file::AbstractString; albedo::Real = 0.06)
+    ds = load_dataset(wind_file)
     # `time` is a coordinate, not a variable. Testing it against ds.variables made this
     # function return (nothing, nothing, nothing) for every file it was ever given.
     needed = ("tau_x", "tau_y", "air_temperature", "surface_pressure",

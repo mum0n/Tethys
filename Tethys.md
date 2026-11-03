@@ -31,7 +31,7 @@ Tethys
 │   ├── Manifest        # Provenance registry, SHA-256 verification, data declarations
 │   ├── Fetchers        # ETOPO, CHS, GLORYS, WOA23, Open-Meteo, TPXO9, Natural Earth
 │   ├── RegionalCube    # 4D spatiotemporal oceanographic assimilation pipeline
-│   ├── Catalog         # DatasetCatalog, DatasetEntry, search, metadata serialization
+│   ├── Catalog         # GeoDataCatalog, DatasetEntry, search, metadata serialization
 │   └── Lakehouse       # Medallion directory layout (bronze, silver, gold)
 └── Partitioning
     ├── SpatialUnits    # Hexagonal, CVT (Lloyd's relaxation), KVT, QVT, BVT, AVT, lattice
@@ -47,7 +47,7 @@ Tethys
 │   ├── Static Graphics # Publication-grade vector maps via Plots.jl
 │   │   ├── Choropleth & Surfaces: choropleth, plot_hexagonal_field, plot_spatial_surface
 │   │   ├── Graphs & Tessellations: spatial_graph_plot, plot_partition
-│   │   ├── Hydrodynamics: plot_advection_arrows, plot_velocity_field, plot_hydrodynamic_section
+│   │   ├── Hydrodynamics: plot_advection_arrows, plot_hydrodynamic_section
 │   │   └── Ecology & Tracking: plot_hsi_choropleth, plot_diffusion_map, timeseries_ci
 │   └── Interactive GIS # Standalone web dashboards via Leaflet.js
 │       ├── Vector Maps: leaflet_choropleth, leaflet_spatial_graph, leaflet_spacetime_map
@@ -545,13 +545,12 @@ $$\mathbf{u}_{\text{dest}} = \mathbf{P} \mathbf{u}_{\text{src}}, \quad \boldsymb
 `Tethys.jl` exposes functional verbs for operating on geospatial data cubes:
 
 ### API Functions
-- **`load_dataset(path; backend)`**: Opens a `GeoDataset` from disk or lakehouse storage.
+- **`load_dataset(uri; backend, cache_dir, bounds)`**: Opens a local dataset or acquires it through a registered source provider.
 - **`save_dataset(path, ds; backend, overwrite)`**: Persists a `GeoDataset` to the chosen storage backend.
 - **`slice_dataset(ds; lon, lat, time, depth)`**: Extracts orthogonal hyperslabs bounded by coordinate intervals.
 - **`sample_dataset(ds, variables; lon, lat, time)`**: Samples values at point coordinates using bilinear spatial interpolation.
 - **`regrid_dataset(ds, target_grid)`**: Remaps fields onto target spatial coordinates using bilinear or conservative remapping.
-- **`select_dataset(ds, vars)`**: Subsets variables into a new lightweight dataset container.
-- **`join_datasets(ds1, ds2; on)`**: Merges two datasets along shared coordinate dimensions.
+- **`join_datasets(datasets; on)`**: Joins datasets along shared coordinate dimensions.
 - **`aggregate_dataset(ds, dim; func)`**: Reduces data cubes along a specified axis using summary statistics (`mean`, `sum`, `maximum`).
 
 ```julia
@@ -569,7 +568,7 @@ obs = sample_dataset(shelf_subset, ["temperature", "salinity"]; lon = -62.5, lat
 
 ## Metadata Catalog and Run State Management
 
-### `DatasetCatalog`
+### `GeoDataCatalog`
 Provides a queryable catalog registry for spatial assets:
 - `register_dataset!(catalog, entry)`: Registers a dataset with spatial bounds, timestamps, and schema definitions.
 - `find_datasets(catalog; name, bbox, time_range)`: Searches registered assets matching spatial and temporal criteria.

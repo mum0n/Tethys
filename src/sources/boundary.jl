@@ -63,7 +63,7 @@ function _central_glorys_subset(lon::Tuple{Float64, Float64}, lat::Tuple{Float64
 end
 
 """
-    fetch_boundary_hydrography_geodata(source::Symbol;
+    fetch_boundary_hydrography(source::Symbol;
         lon_range, lat_range, input_dir,
         month = 0, verbose = true, with_velocities = false) -> NamedTuple
 
@@ -82,7 +82,7 @@ Acquire and load boundary temperature and salinity as sponge targets using Tethy
 NamedTuple with interpolator functions (T, S), and with `u` and `v` as well when
 `with_velocities` is set.
 """
-function fetch_boundary_hydrography_geodata(source::Symbol;
+function fetch_boundary_hydrography(source::Symbol;
     lon_range, lat_range, input_dir,
     month::Int = 0, verbose::Bool = true, with_velocities::Bool = false)
     mkpath(input_dir)
@@ -105,7 +105,7 @@ function fetch_boundary_hydrography_geodata(source::Symbol;
         end
         ((isdir(tp) || isfile(tp)) && (isdir(sp) || isfile(sp))) || error(
             "WOA23 boundary needs $(basename(tp)) and $(basename(sp)) in $(input_dir)")
-        return build_boundary_tracer_interpolators_geodata(tp, sp; T_name = "t_an", S_name = "s_an")
+        return build_boundary_tracer_interpolators(tp, sp; T_name = "t_an", S_name = "s_an")
     end
 
     if source in (:glorys12v1, :glorys_climatology)
@@ -142,14 +142,14 @@ function fetch_boundary_hydrography_geodata(source::Symbol;
             end
             # Convert to zarr. Whichever file the science wants, the interpolator below
             # reads one path, so the converted store is the cache and the .nc is kept as is.
-            ds = geoload(nc; backend = :ncdatasets)
-            geosave(p, ds; backend = :zarr)
+            ds = load_dataset(nc; backend = :ncdatasets)
+            save_dataset(p, ds; backend = :zarr)
         end
         m = month == 0 ? collect(1:12) : [max(1, min(12, month))]
-        tracers = build_boundary_tracer_interpolators_geodata(p, p; T_name = "thetao", S_name = "so",
+        tracers = build_boundary_tracer_interpolators(p, p; T_name = "thetao", S_name = "so",
                                                               months = m)
         with_velocities || return tracers
-        velocities = build_boundary_velocity_interpolators_geodata(p; u_name = "uo", v_name = "vo",
+        velocities = build_boundary_velocity_interpolators(p; u_name = "uo", v_name = "vo",
                                                                   months = m)
         return merge(tracers, velocities)
     end
@@ -163,7 +163,7 @@ function fetch_boundary_hydrography_geodata(source::Symbol;
                 "pre-downloaded 'boundary_hycom.zarr' in '$(input_dir)'."
             )
         end
-        return build_boundary_tracer_interpolators_geodata(p, p; T_name = "water_temp",
+        return build_boundary_tracer_interpolators(p, p; T_name = "water_temp",
                                                             S_name = "salinity", months = [1])
     end
 
@@ -278,7 +278,7 @@ function _boundary_interpolator(lons, lats, deps, data)
 end
 
 """
-    build_boundary_tracer_interpolators_geodata(temp_file, salt_file; T_name, S_name, months=[1]) -> NamedTuple
+    build_boundary_tracer_interpolators(temp_file, salt_file; T_name, S_name, months=[1]) -> NamedTuple
 
 Build (lon, lat, z, t) interpolators for boundary T and S from Tethys files.
 
@@ -292,14 +292,14 @@ Build (lon, lat, z, t) interpolators for boundary T and S from Tethys files.
 # Returns
 NamedTuple with (T, S) interpolator functions.
 """
-function build_boundary_tracer_interpolators_geodata(
+function build_boundary_tracer_interpolators(
     temp_file::AbstractString, salt_file::AbstractString;
     T_name::AbstractString = "t_an", S_name::AbstractString = "s_an",
     months::Vector{Int} = [1]
 )
     # Load temperature GeoDataset
-    temp_ds = geoload(temp_file)
-    salt_ds = geoload(salt_file)
+    temp_ds = load_dataset(temp_file)
+    salt_ds = load_dataset(salt_file)
 
     # Get coordinate arrays. `axis` returns (values, Dimension), so the dimension record is
     # dropped here: everything below works on the values, and taking the pair as-is made
@@ -343,7 +343,7 @@ function build_boundary_tracer_interpolators_geodata(
 end
 
 """
-    build_boundary_velocity_interpolators_geodata(vel_file; u_name = "uo", v_name = "vo",
+    build_boundary_velocity_interpolators(vel_file; u_name = "uo", v_name = "vo",
                                                   months = [1]) -> NamedTuple
 
 Build (lon, lat, z, t) interpolators for the boundary zonal and meridional velocity.
@@ -362,12 +362,12 @@ nothing is known there.
 The interpolation is in time-independent form: the result is a monthly climatology, and
 the tidal signal is supplied separately by the tidal forcing.
 """
-function build_boundary_velocity_interpolators_geodata(
+function build_boundary_velocity_interpolators(
     vel_file::AbstractString;
     u_name::AbstractString = "uo", v_name::AbstractString = "vo",
     months::Vector{Int} = [1]
 )
-    ds = geoload(vel_file)
+    ds = load_dataset(vel_file)
     lons, lats, deps = _boundary_axes(ds)
 
     u_data = _boundary_variable_data(ds, u_name, months)

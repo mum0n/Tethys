@@ -224,6 +224,10 @@ _nc_attrib_value(v::Symbol) = string(v)
 _nc_attrib_value(v::Union{Tuple, AbstractDict}) = string(v)
 _nc_attrib_value(v::AbstractVector{Bool}) = string.(v)
 _nc_attrib_value(v::AbstractVector{Symbol}) = string.(v)
+# Heterogeneous vectors (e.g. a zarr `_ARRAY_DIMENSIONS` carried as `Vector{Any}`)
+# have no single netCDF type; NCDatasets' promotion falls back to `ncType[Any]` and
+# fails with `KeyError`. Serialise them to their string form instead.
+_nc_attrib_value(v::Vector{Any}) = string.(v)
 _nc_attrib_value(v) = v
 
 function backend_write(backend::NCDatasetsBackend, uri::AbstractString,
@@ -244,7 +248,7 @@ function backend_write(backend::NCDatasetsBackend, uri::AbstractString,
             # `ds_file.dim` and `ds_file` are keyed by String, so the guard must pass one:
             # `haskey(ds_file.dim, dim)` with `dim` a Symbol is false for a dimension that is
             # already there, and redefining it makes netCDF-c fail with -42 ("name in use")
-            # on the second `geosave` to the same path.
+            # on the second `save_dataset` to the same path.
             if !haskey(ds_file.dim, string(dim))
                 defDim(ds_file, dim, d.is_unlimited ? Inf : d.size)
             end
@@ -261,6 +265,25 @@ function backend_write(backend::NCDatasetsBackend, uri::AbstractString,
             check_declared_dims(sz, axes, ds.dims)
             if !haskey(ds_file, name)
                 var_attrib = Dict(k => _nc_attrib_value(v) for (k, v) in ga.attrs)
+                # Variables whose data has been materialized in memory (unpacked to a
+                # floating type with NaN standing for missing) no longer carry valid
+                # packing metadata: netCDF rejects a `_FillValue` whose type does not
+                # match the variable's data (error -45), and a stale `scale_factor` /
+                # `add_offset` pair makes the NEXT read apply packing to already
+                # unpacked values, silently dividing them by a packing ratio. Only
+                # drop these attributes when the in-memory type cannot be the packed
+                # storage type; genuinely packed integer variables keep their round trip.
+                if eltype(ga.data) <: AbstractFloat
+                    for drop_key in ("_FillValue", "missing_value", "scale_factor",
+                                     "add_offset", "valid_min", "valid_max",
+                                     "_ARRAY_DIMENSIONS")
+                        k = haskey(var_attrib, drop_key) ? drop_key :
+                            haskey(var_attrib, Symbol(drop_key)) ? Symbol(drop_key) : nothing
+                        if k !== nothing
+                            delete!(var_attrib, k)
+                        end
+                    end
+                end
                 defVar(ds_file, name, eltype(ga.data), tuple(axes...); attrib = var_attrib)
             end
             ds_file[name][ntuple(_ -> Colon(), ndims(ga))...] = ga.data

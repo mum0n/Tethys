@@ -2,7 +2,7 @@
 High-level API: joining datasets.
 """
 
-export join_datasets, geojoin, geomerged
+export join_datasets, merge_datasets
 
 """
     join_datasets(datasets::Vector{GeoDataset}; on::Vector{Symbol}, how::Symbol=:inner) -> GeoDataset
@@ -27,15 +27,14 @@ function join_datasets(datasets::Vector{GeoDataset}; on::Vector{Symbol}, how::Sy
     return Operations.join_datasets(datasets; on=on, how=how)
 end
 
-const geojoin = join_datasets
 
 # Convenience: merge variables from multiple datasets with same grid
 """
-    geomerged(datasets::Vector{GeoDataset}) -> GeoDataset
+    merge_datasets(datasets::Vector{GeoDataset}) -> GeoDataset
 
 Merge variables from datasets that share the same coordinate grid.
 """
-function geomerged(datasets::Vector{GeoDataset})
+function merge_datasets(datasets::Vector{GeoDataset})
     length(datasets) >= 2 || error("Need at least 2 datasets to merge")
     
     # Check they have compatible coordinates

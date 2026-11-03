@@ -13,8 +13,8 @@ Consolidated geospatial foundation layer unifying:
 - **Streamlined Architecture**: Cohesive single-package deployment removing inter-package
   version pinning locks and redundant metadata translations.
 - **Consistent Verb-Object Semantics**: Standard operations (`load_dataset`, `save_dataset`,
-  `slice_dataset`, `sample_dataset`, `regrid_dataset`, `build_projection`, `load_config`,
-  `parse_cli_args`, `assign_spatial_units`).
+  `slice_dataset`, `sample_dataset`, `regrid_dataset`, `build_projection`, `project_forward`,
+  `project_inverse`, `load_config`, `parse_cli_args`, `assign_spatial_units`).
 - **Explicit Failure & Strict Checking**: Missing coordinate metadata or unsupported schemes
   raise informative exceptions rather than silent fallbacks or invented coordinates.
 """
@@ -163,52 +163,7 @@ include("sources/lakehouse.jl")
 include("partitioning/partitioning.jl")
 @reexport using .Partitioning
 
-# ==============================================================================
-# Unified Standard Aliases
-# ==============================================================================
 
-# Dataset operations
-const load_dataset = geoload
-const save_dataset = geosave
-const slice_dataset = geoslice
-const sample_dataset = geovalues
-const regrid_dataset = georegrid
-const select_dataset = geoselect
-const join_datasets = geojoin
-const aggregate_dataset = geoaggregate
-const index_dataset = geoindex
-const geosummary = dataset_summary
-const data_stats = dataset_stats
-const variable_stats = dataset_stats
-const create_dataset_template = create_zarr_template
-
-# Data sources operations
-const load_bathymetry = load_bathymetry_geodata
-const save_bathymetry = save_bathymetry_geodata
-const load_coastline = load_coastline_geodata
-const load_winds = load_wind_stress_geodata
-const build_bulk_surface_flux = build_bulk_surface_flux_geodata
-const fetch_boundary_hydrography = fetch_boundary_hydrography_geodata
-const build_boundary_tracer_interpolators = build_boundary_tracer_interpolators_geodata
-const publish_dataset! = geopublish_dataset!
-const fetch_dataset = geofetch_dataset
-
-# Partitioning operations
-const build_hex_mesh_planar = build_hex_mesh
-
-# Configuration & CLI operations
-const get_config_val = get_config_value
-const display_cli_summary = print_cli_help
-
-# Projection & Geometry operations
-const build_projection = create_projection
-const project_forward = forward_project
-const project_inverse = inverse_project
-const reproject_field = reproject_to_geographic
-
-# Land mask aliases
-const is_point_on_land_geodata = is_point_on_land
-const is_marine_water_geodata = is_marine_water
 # Backend & Source Registration
 # ==============================================================================
 
@@ -222,7 +177,7 @@ end
 function __init__()
     _register_default_backends()
 
-    # Register acquisition driver plugins for geoload / geoget
+    # Register acquisition driver plugins for load_dataset
     register_source_provider!(:erddap, (uri; cache_dir = nothing, bounds = nothing, kwargs...) -> begin
         lon_range = bounds !== nothing ? bounds[1] : (-71.0, -53.0)
         lat_range = bounds !== nothing ? bounds[2] : (40.0, 48.5)
@@ -295,17 +250,17 @@ export
     is_cartesian,
 
     # Configuration & CLI
-    load_config, save_config, get_config_val, get_config_value, resolve_config_path, validate_config,
-    parse_cli_args, display_cli_summary, print_cli_help,
+    load_config, save_config, get_config_value, resolve_config_path, validate_config,
+    parse_cli_args, print_cli_help,
 
     # Coordinate Reference Systems & Projections
     AbstractProjection, GeographicProjection, CoordRefSystemsGeographicProjection,
     CoordRefSystemsProjection, UTMProjection,
     LambertProjection, MercatorProjection, RotatedFrame, ReprojectionGrid,
-    is_planar, resolve_crs, create_projection, build_projection, forward_project, inverse_project,
-    project_forward, project_inverse, grid_convergence_angle, geographic_to_rotated,
+    is_planar, resolve_crs, build_projection, project_forward, project_inverse,
+    grid_convergence_angle, geographic_to_rotated,
     rotated_to_geographic, rotate_vector, unrotate_vector, rotate_vector_to_grid, rotate_vector_to_geo,
-    reproject_to_geographic, reproject_field, optimal_shelf_rotation_angle,
+    reproject_to_geographic, optimal_shelf_rotation_angle,
     utm_to_lonlat, lonlat_to_utm, extract_wkt, is_wgs84_wkt,
     CoordinateTransformer, build_coordinate_transformer, transform_point, transform_polygon,
     projection_from_crs, transform_coordinates, transform_vector_dataset, projection_signature,
@@ -317,17 +272,16 @@ export
 
     # Computational geometry
     regrid_2d_field, regrid_3d_field, buffer_distance_to_degrees, expand_domain_with_buffer,
-    point_in_polygon, is_point_on_land, is_point_on_land_geodata,
-    is_marine_water, is_marine_water_geodata, load_coastline_polygons,
+    point_in_polygon, is_point_on_land, is_marine_water, load_coastline_polygons,
     smooth_bathymetry, get_bathymetry_interpolator, extract_marine_cells, sample_marine_cells,
 
     # Primary dataset API
-    load_dataset, geoload, geoget, save_dataset, geosave, slice_dataset, geoslice,
-    sample_dataset, geovalues, geovalue, geoprofile, geotimeseries,
-    regrid_dataset, georegrid, georegrid_regular, select_dataset, geoselect,
-    join_datasets, geojoin, geomerged, aggregate_dataset, geoaggregate, index_dataset, geoindex,
-    dataset_stats, data_stats, variable_stats, dataset_summary, geosummary,
-    create_dataset_template, create_zarr_template,
+    load_dataset, save_dataset, slice_dataset,
+    sample_dataset, sample_profile, sample_timeseries,
+    regrid_dataset, regrid_dataset_regular,
+    join_datasets, merge_datasets, aggregate_dataset, index_dataset,
+    dataset_stats, variable_stats, dataset_summary,
+    create_zarr_template,
 
     # Backend management
     register_backend, get_backend, list_backends, infer_backend, strip_scheme,
@@ -336,34 +290,31 @@ export
     # Hierarchical analytical storage & Lakehouse
     GeoStorage, open_geostorage, close_geostorage, create_storage_group, has_storage_group,
     write_storage_variable!, read_storage_variable, list_storage_variables, list_storage_groups,
-    lakehouse_dir, set_lakehouse_dir!, project_lakehouse_path,
+    lakehouse_dir, project_lakehouse_path,
     storage_config, store_root, store_path, storage_file_path,
-    lakehouse_path, lakehouse_tiers,
 
     # Catalogs & provenance
-    GeoDataCatalog, DatasetCatalog, DatasetEntry, load_catalog!, save_catalog, register_dataset!,
-    unregister_dataset!, update_dataset!, find_datasets, get_dataset,
-    publish_dataset!, geopublish_dataset!, fetch_dataset, geofetch_dataset,
+    GeoDataCatalog, DatasetEntry, load_catalog!, save_catalog, register_dataset!,
+    publish_dataset!, fetch_catalog_dataset, dataset_location, unregister_dataset!, update_dataset!, find_datasets, get_dataset,
     DATA_SOURCES, DataSource, data_source, describe_data_sources, fetch_input,
     data_provenance, available_data, data_summary, buildable_sources,
 
     # Oceanographic and atmospheric data products
-    load_bathymetry, save_bathymetry, load_bathymetry_geodata, save_bathymetry_geodata,
+    load_bathymetry, save_bathymetry,
     bathymetry, bathymetry_dataset, bathymetry_field, bathymetry_arrays,
     regrid_bathymetry_from_etopo, etopo_bathymetry_field, preferred_bathymetry_source,
-    SCOTIAN_SHELF_COASTLINE, load_coastline, load_coastline_geodata,
-    load_winds, load_wind_stress_geodata, build_bulk_surface_flux, build_bulk_surface_flux_geodata,
+    SCOTIAN_SHELF_COASTLINE, load_coastline, load_wind_stress, build_bulk_surface_flux,
     wind_speed_to_kinematic_stress, wind_speed_from_stress,
     load_woa23_interpolators, fetch_woa23,
-    fetch_boundary_hydrography, fetch_boundary_hydrography_geodata,
-    build_boundary_tracer_interpolators, build_boundary_tracer_interpolators_geodata,
+    fetch_boundary_hydrography, build_boundary_tracer_interpolators, build_boundary_velocity_interpolators,
+    extract_grid_coordinates, slice_bathymetry, slice_wind,
     RegionalCubeConfig, load_cube_config, standard_ocean_depths, assimilate_regional_cube,
 
     # Spatial partitioning and graph topology
     STANDARD_SPATIAL_COORDINATE_PAIRS, STANDARD_TEMPORAL_CANDIDATES,
     assign_spatial_units, assign_spatial_units_inferred, assign_time_units,
     assign_spatiotemporal_units, discretize_data, spatial_block_cv,
-    expand_hull, build_hex_mesh, build_hex_mesh_planar, map_point_to_units,
+    expand_hull, build_hex_mesh, map_point_to_units,
     lonlat_to_xy_km, xy_km_to_lonlat,
     spatial_weights_matrix, spatial_knn_graph, spatial_radius_graph, scaling_factor_bym2,
     compute_network_transfer_matrix,

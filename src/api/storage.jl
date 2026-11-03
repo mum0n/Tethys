@@ -6,14 +6,16 @@ Hierarchical analytical and trajectory storage abstraction for Tethys.
 Provides a unified interface (`GeoStorage`) for managing multi-group, multi-dataset
 scientific archives (such as simulation runs, particle trajectories, metrics,
 and demographic connectivity matrices) across both chunked tensor arrays (Zarr)
-and tabular partitioned collections (GeoParquet).
+and tabular partitioned collections (GeoParquet for spatial tables, Parquet for non-spatial tables).
 """
 
 using ..Types
 using DataFrames
 using Dates
 import Zarr
+import GeoInterface
 import GeoParquet
+import Parquet2
 import TOML
 
 export GeoStorage,
@@ -25,14 +27,12 @@ export GeoStorage,
        read_storage_variable,
        list_storage_variables,
        list_storage_groups,
-       lakehouse_dir,
-       set_lakehouse_dir!
-
+       lakehouse_dir
 """
     GeoStorage
 
 Abstract container representing a hierarchical analytical storage archive.
-Supports both Zarr multi-group stores and GeoParquet directory collections.
+Supports Zarr multi-group stores and Parquet directory collections, with GeoParquet metadata for tables containing geometry.
 """
 mutable struct GeoStorage
     uri::String
@@ -179,7 +179,7 @@ end
 """
     write_storage_variable!(storage::GeoStorage, var_path::AbstractString, data; kwargs...)
 
-Write an array, vector, or table into `storage` at `var_path`.
+Write an array, vector, or table into `storage` at `var_path`. Tabular GeoStorage uses GeoParquet when a geometry column is present and Zstd-compressed Parquet otherwise.
 """
 function write_storage_variable!(
     storage::GeoStorage,
@@ -226,11 +226,23 @@ function write_storage_variable!(
             joinpath(dirname(storage.uri), var_path * ".parquet")
         end
         mkpath(dirname(target_file))
-        if data isa DataFrame
-            GeoParquet.write(target_file, data)
-        else
-            df = DataFrame(value = vec(data))
+        df = data isa DataFrame ? data : DataFrame(value = vec(data))
+        geometry_columns = GeoInterface.geometrycolumns(df)
+        geometry_columns = geometry_columns isa Symbol ? (geometry_columns,) : geometry_columns
+        has_geometry = any(geometry_column -> begin
+            column = Symbol(geometry_column)
+            if !(column in propertynames(df))
+                return false
+            end
+            values = skipmissing(df[!, column])
+            first_value = iterate(values)
+            first_value !== nothing && GeoInterface.isgeometry(first_value[1])
+        end, geometry_columns)
+
+        if has_geometry
             GeoParquet.write(target_file, df)
+        else
+            Parquet2.writefile(target_file, df; compression_codec = :zstd)
         end
         return nothing
     end
@@ -340,7 +352,9 @@ function read_storage_variable(storage::GeoStorage, var_path::AbstractString)
             joinpath(dirname(storage.uri), var_path * ".parquet")
         end
         isfile(target_file) || error("Variable file not found at $(target_file)")
-        return GeoParquet.read(target_file)
+        parquet = Parquet2.Dataset(target_file)
+        return GeoParquet.is_valid(parquet) ?
+            GeoParquet.read(target_file) : DataFrame(parquet; copycols = false)
     end
 end
 
@@ -357,80 +371,24 @@ read_storage_variable(
     lakehouse_dir(subpaths...; create::Bool=false) -> String
 
 Resolve the canonical root directory of the shared data lakehouse across all
-projects. The resolution order is:
-1. Environment variable `TETHYS_LAKEHOUSE` or `GEODATA_LAKEHOUSE` (highest precedence).
-2. Project-level preference in `LocalPreferences.toml` (`[Tethys] lakehouse_dir`).
-3. User-level configuration file `~/.tethys/storage.toml` or `~/.geodata/storage.toml` (`[storage] store_root`).
-4. Workspace proximity fallback `normpath(joinpath(@__DIR__, "..", "..", "..", "lakehouse"))`.
+projects. There is a single source of truth: the sibling workspace directory
+`projects/lakehouse` (relative to this package). No environment variables,
+`LocalPreferences.toml`, or user config files are consulted.
 
-If `subpaths` are provided, they are concatenated to the resolved root using `joinpath`.
+If `subpaths` are provided, they are concatenated to the resolved root using
+`joinpath` (e.g. `lakehouse_dir("TethysFlow", "scotian_shelf")`).
 When `create=true`, any missing intermediate directories are created on disk.
 """
 function lakehouse_dir(subpaths...; create::Bool = false)::String
-    root = if haskey(ENV, "TETHYS_LAKEHOUSE") && !isempty(ENV["TETHYS_LAKEHOUSE"])
-        ENV["TETHYS_LAKEHOUSE"]
-    elseif haskey(ENV, "GEODATA_LAKEHOUSE") && !isempty(ENV["GEODATA_LAKEHOUSE"])
-        ENV["GEODATA_LAKEHOUSE"]
-    else
-        local_pref = joinpath(pwd(), "LocalPreferences.toml")
-        val = ""
-        if isfile(local_pref)
-            try
-                parsed = TOML.parsefile(local_pref)
-                if haskey(parsed, "Tethys") && haskey(parsed["Tethys"], "lakehouse_dir")
-                    val = String(parsed["Tethys"]["lakehouse_dir"])
-                end
-            catch
-                val = ""
-            end
-        end
-        if isempty(val)
-            user_cfg_tethys = joinpath(homedir(), ".tethys", "storage.toml")
-            user_cfg_geo = joinpath(homedir(), ".geodata", "storage.toml")
-            user_cfg = isfile(user_cfg_tethys) ? user_cfg_tethys : (isfile(user_cfg_geo) ? user_cfg_geo : "")
-            if !isempty(user_cfg)
-                try
-                    parsed = TOML.parsefile(user_cfg)
-                    haskey(parsed, "storage") && haskey(parsed["storage"], "store_root") ?
-                        String(parsed["storage"]["store_root"]) : ""
-                catch
-                    ""
-                end
-            else
-                ""
-            end
-        else
-            val
-        end
-    end
-
-    if isempty(root)
-        candidate = normpath(joinpath(@__DIR__, "..", "..", "..", "lakehouse"))
-        root = candidate
-    end
-
+    # Single source of truth: the shared sibling workspace lakehouse.
+    # No environment variables, LocalPreferences, or user config files are
+    # consulted — `projects/lakehouse` (relative to this package) is the root.
+    root = normpath(joinpath(@__DIR__, "..", "..", "..", "lakehouse"))
     target = isempty(subpaths) ? root : joinpath(root, subpaths...)
     if create && !isdir(target)
         mkpath(target)
     end
     return normpath(target)
-end
-
-"""
-    set_lakehouse_dir!(path::AbstractString)
-
-Persistently set the shared lakehouse root path in `LocalPreferences.toml` under
-`[Tethys] lakehouse_dir`.
-"""
-function set_lakehouse_dir!(path::AbstractString)
-    local_pref = joinpath(pwd(), "LocalPreferences.toml")
-    cfg = isfile(local_pref) ? (try TOML.parsefile(local_pref) catch; Dict{String, Any}() end) : Dict{String, Any}()
-    tethys_dict = get!(cfg, "Tethys", Dict{String, Any}())
-    tethys_dict["lakehouse_dir"] = abspath(path)
-    open(local_pref, "w") do io
-        TOML.print(io, cfg)
-    end
-    return abspath(path)
 end
 
 """

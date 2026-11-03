@@ -4,8 +4,8 @@
 Point-in-polygon evaluation and terrestrial/marine mask determinations based on
 geographic boundary geometries.
 
-Functions in this module evaluate spatial points against closed polygon rings.
-Network operations and dataset ingestion are separated and reside in `GeoDataSources`.
+Functions in this module evaluate spatial points against closed polygon rings, 
+network operations and dataset ingestion.
 Boundary geometries are supplied explicitly by callers or loaded from specified files.
 """
 
@@ -137,7 +137,7 @@ function load_coastline_polygons(filepath::AbstractString)
 end
 
 """
-    is_point_on_land_geodata(
+    is_point_on_land(
         lon::Real,
         lat::Real;
         coastline::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing,

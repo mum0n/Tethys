@@ -1,11 +1,9 @@
 """
-High-level API: convenience selectors built on `geoselect`.
+High-level API: nearest-coordinate selection.
 """
 
 export geonearest
 
-# geoselect itself lives in api/slice.jl, next to geoslice: they share one contract and
-# differ only in the name callers use.
 
 """
     geonearest(ds::GeoDataset; lon, lat, depth=nothing, time=nothing) -> GeoDataset
@@ -19,5 +17,5 @@ function geonearest(ds::GeoDataset; lon, lat, depth = nothing, time = nothing)
     kwargs = Dict{Symbol, Any}(:lon => lon, :lat => lat)
     depth === nothing || (kwargs[:depth] = depth)
     time === nothing || (kwargs[:time] = time)
-    return geoselect(ds; kwargs...)
+    return slice_dataset(ds; kwargs...)
 end

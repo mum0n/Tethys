@@ -17,7 +17,7 @@ For the complete API specification, mathematical foundations, architectural revi
 - **Physical Data Ingestion**: Automated fetchers with SHA-256 cryptographic provenance verification for ETOPO 2022 bathymetry, CHS soundings, Copernicus Marine GLORYS12V1 physics, WOA23 hydrography, Open-Meteo surface winds, and TPXO9 tidal velocity atlas.
 - **Spatial & Spatiotemporal Partitioning**: Hexagonal honeycomb tessellation, Centroidal Voronoi Tessellation (CVT) via Lloyd's relaxation, K-means partitioning, connected spatial graph construction (`spatial_weights_matrix`), island bridging via KD-tree nearest neighbors, and BYM2 spectral scaling factor ($\tau$) computation.
 - **Visualization Layer (`TethysPlots.jl`)**: Dedicated plotting and mapping library providing publication-ready static vector figures (`Plots.jl`) and interactive Leaflet GIS dashboards (`Leaflet.js`).
-- **Catalog & Provenance**: `DatasetCatalog` registry and deterministic pipeline artifact management (`purge_run_state`).
+- **Catalog & Provenance**: `GeoDataCatalog` registry and deterministic pipeline artifact management (`purge_run_state`).
 
 ---
 

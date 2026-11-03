@@ -5,6 +5,7 @@
 using Test
 using CoordRefSystems
 using Dates
+using DataFrames
 using LinearAlgebra
 using SparseArrays
 using Statistics
@@ -83,9 +84,9 @@ println("Running Tethys test segments: ", join(ACTIVE_SEGMENTS, ", "))
 
                 loaded = load_config(cfg_path)
                 @test loaded["project"]["name"] == "TethysRun"
-                @test get_config_val(loaded, "project", "threads", 1) == 4
-                @test get_config_val(loaded, "project", "missing_key", 99) == 99
-                @test get_config_val(loaded, "nonexistent_section", "k", "def") == "def"
+                @test get_config_value(loaded, "project", "threads", 1) == 4
+                @test get_config_value(loaded, "project", "missing_key", 99) == 99
+                @test get_config_value(loaded, "nonexistent_section", "k", "def") == "def"
 
                 resolved = resolve_config_path(loaded, "relative/path/grid.zarr")
                 @test isabspath(resolved)
@@ -109,7 +110,7 @@ println("Running Tethys test segments: ", join(ACTIVE_SEGMENTS, ", "))
             @test :grid in opts["actions"]
 
             buf = IOBuffer()
-            display_cli_summary(buf, "TethysTest", "Geospatial Execution Engine",
+            print_cli_help(buf, "TethysTest", "Geospatial Execution Engine",
                                 Dict("grid" => "Build spatial mesh"))
             summary_str = String(take!(buf))
             @test occursin("TethysTest", summary_str)
@@ -164,7 +165,7 @@ println("Running Tethys test segments: ", join(ACTIVE_SEGMENTS, ", "))
                 actual = transform_point(tf, (500_000.0, 4_900_000.0))
                 @test isapprox(actual[1], expected[1]; atol = 1e-8)
                 @test isapprox(actual[2], expected[2]; atol = 1e-8)
-                @test_throws ArgumentError create_projection(crs =
+                @test_throws ArgumentError build_projection(crs =
                     "PROJCS[\"Unregistered local CRS\",GEOGCS[\"WGS 84\"]]")
             end
 
@@ -252,6 +253,45 @@ println("Running Tethys test segments: ", join(ACTIVE_SEGMENTS, ", "))
                 read_back = read_storage_variable(gs, "simulation_01", "pressure")
                 @test read_back == [101.3, 101.5, 102.0]
                 close_geostorage(gs)
+
+                # Tabular simulation indicators are non-spatial Parquet, while
+                # geometry-bearing tables continue through GeoParquet.
+                parquet_path = joinpath(tmp, "simulation_tables")
+                parquet = open_geostorage(
+                    joinpath(parquet_path, "_collection.parquet");
+                    backend = :geoparquet,
+                    create = true
+                )
+                metrics = DataFrame(time = [1.0, 2.0], abundance = [12, 15])
+                write_storage_variable!(parquet, "annual_production", metrics)
+                loaded_metrics = read_storage_variable(parquet, "annual_production")
+                @test isequal(loaded_metrics, metrics)
+                @test isfile(joinpath(parquet_path, "annual_production.parquet"))
+                close_geostorage(parquet)
+
+                # GeoDataCatalog TOML serialization round-trip
+                cat_file = joinpath(tmp, "catalog.toml")
+                cat = GeoDataCatalog(cat_file)
+                entry = DatasetEntry(
+                    key = :synthetic_elevation,
+                    name = "Synthetic Elevation",
+                    format = :zarr,
+                    location = zarr_path,
+                    variables = ["var1"],
+                    tier = :raw,
+                    producer = "TethysTests"
+                )
+                pub_uuid = publish_dataset!(cat, entry; save_now = true)
+                @test isfile(cat_file)
+
+                loaded_cat = GeoDataCatalog(cat_file)
+                @test haskey(loaded_cat.key_index, :synthetic_elevation)
+                fetched = fetch_catalog_dataset(loaded_cat, :synthetic_elevation)
+                @test fetched.uuid == pub_uuid
+                @test fetched.name == "Synthetic Elevation"
+                @test fetched.producer == "TethysTests"
+                @test fetched.access_count == 1
+                @test dataset_location(fetched) == normpath(fetched.location)
             end
         end
     end
@@ -272,16 +312,75 @@ println("Running Tethys test segments: ", join(ACTIVE_SEGMENTS, ", "))
                 Dict(:lon => d_lon, :lat => d_lat)
             )
 
+            # Only the canonical slice and sample APIs are exported.
+            @test !isdefined(Tethys, :subset_dataset)
+            @test !isdefined(Tethys, :subset_dataset_spatial)
+            @test !isdefined(Tethys, :subset_dataset_temporal)
+            @test !isdefined(Tethys, :sample_value)
+            @test isdefined(Tethys, :slice_dataset_indices)
+            @test isdefined(Tethys, :build_boundary_velocity_interpolators)
+            @test isdefined(Tethys, :extract_grid_coordinates)
+            @test isdefined(Tethys, :slice_bathymetry)
+            @test isdefined(Tethys, :slice_wind)
+            @test isdefined(Tethys, :publish_dataset!)
+            @test isdefined(Tethys, :fetch_catalog_dataset)
+            @test isdefined(Tethys, :dataset_location)
+            @test !isdefined(Tethys, :build_boundary_velocity_interpolators_geodata)
+            @test !isdefined(Tethys, :slice_bathymetry_geodata)
+            @test !isdefined(Tethys, :slice_wind_geodata)
+            @test !isdefined(Tethys, :extract_grid_coordinates_geodata)
+            @test !isdefined(Tethys, :geopublish!)
+            @test !isdefined(Tethys, :geofetch)
+            @test !isdefined(Tethys, :DatasetCatalog)
+
             # Spatial slicing
             sliced = slice_dataset(ds; lon = (-68.0, -62.0), lat = (42.0, 48.0))
             @test haskey(sliced, "elevation")
             @test size(sliced["elevation"], 1) < 11
             @test size(sliced["elevation"], 2) < 11
+            selected = slice_dataset_indices(ds, :lon, [2, 1])
+            @test selected.coords[:lon].data == lons[[2, 1]]
 
             # Point query / sample
             vals = sample_dataset(ds, ["elevation"]; lon = -65.0, lat = 45.0)
             @test haskey(vals, "elevation")
             @test vals["elevation"] isa Real
+
+            # Regrid utils: slice_bathymetry and extract_grid_coordinates
+            d_z = Dimension(name = :depth, size = 1, coords = [0.0])
+            ds_3d = GeoDataset(
+                Dict("elevation" => ga),
+                Dict(:lon => GeoArray(lons; dims = [d_lon]),
+                     :lat => GeoArray(lats; dims = [d_lat]),
+                     :depth => GeoArray([0.0]; dims = [d_z])),
+                Dict(:lon => d_lon, :lat => d_lat, :depth => d_z)
+            )
+            grid_coords = extract_grid_coordinates(ds_3d)
+            @test length(grid_coords.lons) == 11
+            @test length(grid_coords.lats) == 11
+            @test grid_coords.depths == [0.0]
+
+            bathy_sub = slice_bathymetry(ds; lon_range = (-68.0, -62.0), lat_range = (42.0, 48.0))
+            @test haskey(bathy_sub, "elevation")
+            @test size(bathy_sub["elevation"], 1) < 11
+
+            # Provider acquisition is part of the canonical loader API.
+            @test !isdefined(Tethys, :geoget)
+            received = Ref{Any}(nothing)
+            register_source_provider!(:test_provider, (uri; cache_dir = nothing, bounds = nothing,
+                force = false, backend = nothing, marker = nothing) -> begin
+                received[] = (uri, cache_dir, bounds, force, backend, marker)
+                ds
+            end)
+            try
+                loaded = load_dataset("test_provider://fixture"; cache_dir = "cache",
+                    bounds = ((-70.0, -60.0), (40.0, 50.0)), marker = 7)
+                @test loaded === ds
+                @test received[] == ("test_provider://fixture", "cache",
+                    ((-70.0, -60.0), (40.0, 50.0)), false, nothing, 7)
+            finally
+                unregister_source_provider!(:test_provider)
+            end
         end
     end
 

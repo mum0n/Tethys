@@ -119,7 +119,7 @@ Both harmonic formulations are valid and the form found is reported.
 """
 function _validate_tpxo9_velocity(path; lon_range = nothing, lat_range = nothing,
                                   verbose::Bool = true)
-    ds = geoload(path)
+    ds = load_dataset(path)
     haskey(ds.variables, "con") || error(
         "$(basename(path)) has no `con` constituent list, so the tidal constituents cannot " *
         "be named. The TPXO9-Atlas velocity product carries one.")

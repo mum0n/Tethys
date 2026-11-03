@@ -2,7 +2,7 @@
 High-level API: regridding.
 """
 
-export georegrid, regrid_dataset, georegrid_regular
+export regrid_dataset, regrid_dataset_regular
 
 """
     regrid_dataset(ds::GeoDataset, target_grid::GeoDataset; method::Symbol=:bilinear, vars::Vector{String}=String[]) -> GeoDataset
@@ -28,15 +28,14 @@ function regrid_dataset(ds::GeoDataset, target_grid::GeoDataset; method::Symbol=
     return regrid(ds, target_grid; method=method, vars=vars)
 end
 
-const georegrid = regrid_dataset
 
 # Convenience: regrid to regular lat/lon grid
 """
-    georegrid_regular(ds::GeoDataset; lon::AbstractVector, lat::AbstractVector, depth::AbstractVector=Float64[], method::Symbol=:bilinear) -> GeoDataset
+    regrid_dataset_regular(ds::GeoDataset; lon::AbstractVector, lat::AbstractVector, depth::AbstractVector=Float64[], method::Symbol=:bilinear) -> GeoDataset
 
 Regrid to a regular lat/lon/depth grid.
 """
-function georegrid_regular(ds::GeoDataset; lon::AbstractVector, lat::AbstractVector, depth::AbstractVector=Float64[], method::Symbol=:bilinear)
+function regrid_dataset_regular(ds::GeoDataset; lon::AbstractVector, lat::AbstractVector, depth::AbstractVector=Float64[], method::Symbol=:bilinear)
     # Build target grid dataset
     coords = Dict{Symbol, GeoArray}()
     dims = Dict{Symbol, Dimension}()
@@ -56,5 +55,5 @@ function georegrid_regular(ds::GeoDataset; lon::AbstractVector, lat::AbstractVec
     
     target = GeoDataset(Dict{String, GeoArray}(), coords, dims, ds.crs, Dict{String, Any}(), ds.backend, "regular_grid")
     
-    return georegrid(ds, target; method=method)
+    return regrid_dataset(ds, target; method=method)
 end

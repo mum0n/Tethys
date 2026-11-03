@@ -43,7 +43,7 @@ function raw_path(key::Symbol)
     end
     path = joinpath(RAW_DATA_DIR, name)
     isfile(path) || error("Raw file missing from this package: $(path). " *
-                          "It is tier-1 data and is expected to be shipped with GeoDataSources.")
+                          "It is tier-1 data and is expected to be shipped with Tethys.")
     return path
 end
 
@@ -305,7 +305,7 @@ function benthic_dataset(
     d_t === nothing || (dims_seen[:time] = d_t)
 
     attrs = Dict{String, Any}(
-        "source" => "GeoDataSources tier-1 raw data: $(BIODATA_RAW[source_key])",
+        "source" => "Tethys tier-1 raw data: $(BIODATA_RAW[source_key])",
         "sha256" => raw_data_digests()[source_key],
         "interpolated" => interpolated,
         "fields" => sort!(collect(string.(keys(fields)))),
@@ -333,7 +333,7 @@ Four tiers, and the boundaries between them are what make each one checkable:
 Tier 3 is per-source: `fetch_bottom_temperature` binning bottom temperature, and nothing
 else, is the whole of it. Tier 4 is the assembled product: `assimilate_regional_cube`
 resolves each variable's source through `fetch_input` - which writes tier 3 - loads it, and
-writes it into the cube. The boundary is a `geoload`, so a cube can be rebuilt from tier 3
+writes it into the cube. The boundary is a `load_dataset`, so a cube can be rebuilt from tier 3
 without re-binning, and a grid can be changed without re-ingesting.
 
 The ingested tier is the one that was missing: without it, the only place the filtered point
@@ -361,7 +361,7 @@ vector of `NamedTuple`s.
 
 `lon` and `lat` become the geometry column, which is what the data are - points - so the
 ingested tier is a point cloud any GeoParquet reader can open without knowing anything
-about GeoDataSources, and every column keeps its own type rather than being flattened to
+about Tethys, and every column keeps its own type rather than being flattened to
 text and parsed back. Missing values are written as missing, not as `NaN`, so a station
 whose depth was never recorded is distinguishable from one whose depth was recorded as
 zero.
@@ -401,7 +401,7 @@ Read a point table written by `_write_point_table`, returning `(columns, rows)` 
 rows as `NamedTuple`s keyed by column name.
 
 Longitude and latitude are recovered from the geometry column, so a row's fields are
-exactly the `columns` the writer was given. Reading through `geoload` on the same path is
+exactly the `columns` the writer was given. Reading through `load_dataset` on the same path is
 also possible and is what the GeoParquet backend does; this reader exists because the
 grinding step wants named tuples, not a `GeoDataset`.
 """
@@ -899,7 +899,7 @@ function fetch_bottom_temperature(;
                 "decision made elsewhere.",
     )
     output_path === nothing && return ds
-    geosave(output_path, ds)
+    save_dataset(output_path, ds)
     verbose && println("  saved gridded product to $(output_path)")
     return ds
 end
@@ -966,7 +966,7 @@ function fetch_substrate_grainsize(;
                 "and says so rather than passing for measurements.",
     )
     output_path === nothing && return ds
-    geosave(output_path, ds)
+    save_dataset(output_path, ds)
     verbose && println("  saved gridded product to $(output_path)")
     return ds
 end
@@ -1037,7 +1037,7 @@ function fetch_nwa_bathymetry(;
                 "not interchangeable.",
     )
     output_path === nothing && return ds
-    geosave(output_path, ds)
+    save_dataset(output_path, ds)
     verbose && println("  saved gridded product to $(output_path)")
     return ds
 end

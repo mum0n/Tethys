@@ -15,7 +15,7 @@ using ..StorageRegistry
 using Dates
 using UUIDs
 using SHA
-using JSON3
+using TOML
 using Interpolations
 using DataFrames
 using Downloads
@@ -153,100 +153,208 @@ end
 
 
 
-"""
-    load_catalog!(catalog::GeoDataCatalog, file::String)
+const _TOML_REGISTRY_SCHEMA_VERSION = 1
 
-    Load catalog entries from a JSON file.
+"""
+    _toml_value(v) -> value | nothing
+
+Coerce one catalog value into a representation supported by TOML.
+Returns `nothing` when the key should be omitted.
+"""
+function _toml_value(v)
+    (v === nothing || v isa Missing) && return nothing
+    v isa Symbol && return String(v)
+    v isa UUID && return string(v)
+    v isa Union{Date, Dates.TimeType} && return string(v)
+    v isa Bool && return v
+    v isa Integer && return v
+    if v isa AbstractFloat
+        isfinite(v) && return v
+        return string(v)
+    end
+    v isa AbstractString && return v
+    if v isa AbstractDict
+        out = Dict{String, Any}()
+        for (k, val) in v
+            clean = _toml_value(val)
+            clean === nothing || (out[String(k)] = clean)
+        end
+        return out
+    end
+    if v isa AbstractVector || v isa Tuple
+        vals = Any[_toml_value(x) for x in v]
+        vals = Any[x === nothing ? "" : x for x in vals]
+        kinds = Set(typeof.(vals))
+        if length(kinds) <= 1
+            return Any[vals...]
+        end
+        if all(x -> x isa Integer || x isa AbstractFloat, vals)
+            return Any[Float64(x) for x in vals]
+        end
+        return String[string(x) for x in vals]
+    end
+    v isa AbstractSet && return sort!(String[string(x) for x in v])
+    return string(v)
+end
+
+function _toml_entry_order(entries)
+    return sort!(
+        collect(entries);
+        by = e -> (isempty(String(e.key)), String(e.key), e.name, string(e.uuid))
+    )
+end
+
+"""
+    _usage_log_path(catalog::GeoDataCatalog) -> String
+
+Path for append-only usage events beside the registry file: `<stem>.usage.jsonl`.
+"""
+function _usage_log_path(catalog::GeoDataCatalog)
+    file = catalog.catalog_file
+    isempty(file) && return ""
+    dir = dirname(abspath(file))
+    stem = first(splitext(basename(file)))
+    return joinpath(dir, stem * ".usage.jsonl")
+end
+
+function _append_usage_event(
+    catalog::GeoDataCatalog,
+    uuid::UUID,
+    event::Symbol;
+    bytes::Union{Nothing, Int} = nothing
+)
+    path = _usage_log_path(catalog)
+    isempty(path) && return false
+    mkpath(dirname(path))
+    entry = get(catalog.entries, uuid, nothing)
+    key = entry === nothing ? "" : String(entry.key)
+    ts = Dates.format(Dates.now(), dateformat"yyyy-mm-ddTHH:MM:SS")
+    open(path, "a") do io
+        println(io, ts, "	", uuid, "	", event, "	", key,
+                "	", bytes === nothing ? "" : string(bytes))
+    end
+    return true
+end
+
+"""
+    load_catalog!(catalog::GeoDataCatalog, file::String) -> GeoDataCatalog
+
+Load catalog entries from a TOML catalog file.
+
+# Inputs
+- `catalog`: Target `GeoDataCatalog` to populate.
+- `file`: Path to the TOML catalog file.
+
+# Outputs
+- The updated `GeoDataCatalog`.
 """
 function load_catalog!(catalog::GeoDataCatalog, file::String)
     if !isfile(file)
         throw(ArgumentError("Catalog file does not exist: $file"))
     end
-    
-    try
-        # Read JSON data
-        data = JSON3.read(read(file, String))
-        
-        # Restore catalog metadata
-        catalog.description = get(data, "description", "")
-        catalog.version = get(data, "version", "1.0")
-        catalog.created = Dates.DateTime(get(data, "created", string(Dates.now())))
-        catalog.updated = Dates.DateTime(get(data, "updated", string(Dates.now())))
-        catalog.readonly = get(data, "readonly", false)
-        catalog.auto_save = get(data, "auto_save", true)
-        
-        # Restore entries
-        entries_data = get(data, "entries", Dict{String, Any}())
-        for (uuid_key, entry_data) in entries_data
-            uuid = UUIDs.UUID(string(uuid_key))
-            entry = _deserialize_entry(entry_data)
-            catalog.entries[uuid] = entry
-            
-            # Update basic indices
-            if entry.key !== Symbol("")
-                catalog.key_index[entry.key] = uuid
-            end
-            if !isempty(entry.name)
-                if !haskey(catalog.name_index, entry.name)
-                    catalog.name_index[entry.name] = UUID[]
-                end
-                push!(catalog.name_index[entry.name], uuid)
-            end
-        end
-        
-        # Rebuild statistics
-        _update_stats!(catalog)
-        
-        catalog.updated = Dates.now()
+
+    data = try
+        TOML.parsefile(file)
     catch e
-        throw(ErrorException("Failed to load catalog from $file: $e"))
+        throw(ErrorException("Failed to parse catalog TOML $file: $e"))
     end
-    
+
+    head = get(data, "catalog", Dict{String, Any}())
+    catalog.description = String(get(head, "description", ""))
+    catalog.version = String(get(head, "version", "1.0"))
+    if haskey(head, "created")
+        catalog.created = Dates.DateTime(string(head["created"]))
+    end
+    if haskey(head, "updated")
+        catalog.updated = Dates.DateTime(string(head["updated"]))
+    end
+    catalog.readonly = Bool(get(head, "readonly", false))
+    catalog.auto_save = Bool(get(head, "auto_save", true))
+
+    rows = get(data, "dataset", [])
+    for row in rows
+        entry = _deserialize_entry(row)
+        catalog.entries[entry.uuid] = entry
+        if entry.key !== Symbol("")
+            catalog.key_index[entry.key] = entry.uuid
+        end
+        if !isempty(entry.name)
+            if !haskey(catalog.name_index, entry.name)
+                catalog.name_index[entry.name] = UUID[]
+            end
+            push!(catalog.name_index[entry.name], entry.uuid)
+        end
+    end
+
+    _update_stats!(catalog)
+    catalog.updated = Dates.now()
     return catalog
 end
 
-function save_catalog(catalog::GeoDataCatalog, file::String="")
+"""
+    save_catalog(catalog::GeoDataCatalog, file::String = "") -> Nothing
+
+Save catalog entries to a TOML catalog file atomically.
+
+# Inputs
+- `catalog`: `GeoDataCatalog` to serialize.
+- `file`: Destination file path. If empty, uses `catalog.catalog_file`.
+"""
+function save_catalog(catalog::GeoDataCatalog, file::String = "")
     target_file = isempty(file) ? catalog.catalog_file : file
-    
+
     if isempty(target_file)
         throw(ArgumentError("No catalog file specified for saving"))
     end
-    
+
     if catalog.readonly
         throw(ArgumentError("Catalog is read-only and cannot be saved"))
     end
-    
-    try
-        # Prepare data for serialization
-        data = Dict{String, Any}(
-            "schema_version" => 1,
+
+    entry_tables = Vector{Dict{String, Any}}()
+    for e in _toml_entry_order(values(catalog.entries))
+        t = _toml_value(_serialize_entry(e))
+        for vol in ("access_count", "last_accessed", "total_download_size")
+            delete!(t, vol)
+        end
+        dims = Dict{String, Any}()
+        for (name, dim) in pairs(e.dimensions)
+            ser = _toml_value(_serialize_dimension(dim))
+            ser isa AbstractDict && (dims[String(name)] = ser)
+        end
+        t["dimensions"] = dims
+        push!(entry_tables, t)
+    end
+
+    data = Dict{String, Any}(
+        "catalog" => Dict{String, Any}(
+            "schema_version" => _TOML_REGISTRY_SCHEMA_VERSION,
             "description" => catalog.description,
             "version" => catalog.version,
             "created" => string(catalog.created),
             "updated" => string(catalog.updated),
             "readonly" => catalog.readonly,
             "auto_save" => catalog.auto_save,
-            "entries" => Dict{String, Any}()
-        )
-        
-        # Serialize entries
-        for (uuid, entry) in catalog.entries
-            data["entries"][string(uuid)] = _serialize_entry(entry)
-        end
-        
-        # Write to file
-        mkpath(dirname(target_file))  # Ensure directory exists
-        write(target_file, JSON3.write(data))
-        
-        catalog.updated = Dates.now()
-        
+        ),
+        "dataset" => entry_tables
+    )
+
+    mkpath(dirname(abspath(target_file)))
+    dir = dirname(abspath(target_file))
+    tmp, tmpio = mktemp(dir)
+    try
+        open(io -> TOML.print(io, data; sorted = true), tmp, "w")
+        close(tmpio)
+        mv(tmp, target_file; force = true)
     catch e
-        throw(ErrorException("Failed to save catalog to $target_file: $e"))
+        isfile(tmp) && rm(tmp; force = true)
+        rethrow(e)
     end
-    
+
+    catalog.updated = Dates.now()
     return nothing
 end
-
+    
 # ============================================================================
 # Entry Serialization/Deserialization
 # ============================================================================
@@ -284,7 +392,7 @@ function _serialize_entry(entry::DatasetEntry)::Dict{String, Any}
     )
 end
 
-function _deserialize_entry(data::Union{AbstractDict, JSON3.Object})::DatasetEntry
+function _deserialize_entry(data::AbstractDict)::DatasetEntry
     # Handle dimensions specially
     dimensions_dict = Dict{String, Dimension}()
     if haskey(data, "dimensions") || haskey(data, :dimensions)
@@ -362,18 +470,28 @@ function _serialize_dimension(dim::Dimension)::Dict{String, Any}
     )
 end
 
-function _deserialize_dimension(data::Union{AbstractDict, JSON3.Object})::Dimension
+function _deserialize_dimension(data::AbstractDict)::Dimension
+    # `string(dim)` here matches what `_serialize_dimension` wrote (e.g. "DIM_SPATIAL");
+    # @enum has no String constructor, unlike what the old code assumed.
+    dim_type = get(_DIM_TYPE_BY_NAME, string(get(data, "dim_type", "DIM_GENERIC")), DIM_GENERIC)
     return Dimension(
         name = Symbol(get(data, "name", "")),
         size = get(data, "size", nothing),
-        coords = get(data, "coords") !== nothing ? collect(get(data, "coords")) : nothing,
+        coords = let c = get(data, "coords", nothing); c !== nothing ? collect(c) : nothing end,
         units = get(data, "units", ""),
         standard_name = get(data, "standard_name", nothing),
-        dim_type = DimensionType(get(data, "dim_type", "DIM_GENERIC")),
+        dim_type = dim_type,
         calendar = get(data, "calendar", nothing),
         is_unlimited = get(data, "is_unlimited", false)
     )
 end
+
+const _DIM_TYPE_BY_NAME = Dict{String, DimensionType}(
+    string(DIM_SPATIAL)    => DIM_SPATIAL,
+    string(DIM_TEMPORAL)   => DIM_TEMPORAL,
+    string(DIM_PARAMETRIC) => DIM_PARAMETRIC,
+    string(DIM_GENERIC)    => DIM_GENERIC,
+)
 
 # ============================================================================
 # Catalog Statistics
@@ -817,7 +935,7 @@ function access_dataset!(catalog::GeoDataCatalog, uuid::UUID)::DatasetEntry
     
     # Auto-save if enabled
     if catalog.auto_save && !isempty(catalog.catalog_file)
-        save_catalog(catalog)
+            _append_usage_event(catalog, uuid, :access)
     end
     
     return entry
@@ -841,7 +959,7 @@ function record_download!(catalog::GeoDataCatalog, uuid::UUID, bytes_downloaded:
     
     # Auto-save if enabled
     if catalog.auto_save && !isempty(catalog.catalog_file)
-        save_catalog(catalog)
+        _append_usage_event(catalog, uuid, :download; bytes = Int(bytes_downloaded))
     end
     
     return entry
@@ -908,23 +1026,12 @@ end
 # ============================================================================
 
 """
-    geopublish!(catalog::GeoDataCatalog, entry::DatasetEntry; save_now::Bool = true) -> UUID
-    geopublish!(catalog::GeoDataCatalog, location::String;
-                key::Symbol,
-                name::String,
-                tier::Symbol = :raw,
-                producer::String = "",
-                derived_from::Vector{Symbol} = Symbol[],
-                format::Symbol = :zarr,
-                variables::Vector{String} = String[],
-                spatial_bounds::Tuple{Float64, Float64, Float64, Float64} = (0.0, 0.0, 0.0, 0.0),
-                temporal_coverage::Tuple{DateTime, DateTime} = (DateTime(1970,1,1), DateTime(1970,1,1)),
-                notes::String = "",
-                save_now::Bool = true) -> UUID
+    publish_dataset!(catalog::GeoDataCatalog, entry::DatasetEntry; save_now::Bool = true) -> UUID
+    publish_dataset!(catalog::GeoDataCatalog, location::String; kwargs...) -> UUID
 
 Publish and index a dataset into the Tethys lakehouse repository.
 """
-function geopublish!(catalog::GeoDataCatalog, entry::DatasetEntry; save_now::Bool = true)::UUID
+function publish_dataset!(catalog::GeoDataCatalog, entry::DatasetEntry; save_now::Bool = true)::UUID
     uuid = register_dataset!(catalog, entry)
     if save_now && !catalog.auto_save && !isempty(catalog.catalog_file)
         save_catalog(catalog)
@@ -932,18 +1039,22 @@ function geopublish!(catalog::GeoDataCatalog, entry::DatasetEntry; save_now::Boo
     return uuid
 end
 
-function geopublish!(catalog::GeoDataCatalog, location::String;
-                    key::Symbol,
-                    name::String,
-                    tier::Symbol = :raw,
-                    producer::String = "",
-                    derived_from::Vector{Symbol} = Symbol[],
-                    format::Symbol = :zarr,
-                    variables::Vector{String} = String[],
-                    spatial_bounds::Tuple{Float64, Float64, Float64, Float64} = (0.0, 0.0, 0.0, 0.0),
-                    temporal_coverage::Tuple{DateTime, DateTime} = (DateTime(1970,1,1), DateTime(1970,1,1)),
-                    notes::String = "",
-                    save_now::Bool = true)::UUID
+function publish_dataset!(
+    catalog::GeoDataCatalog,
+    location::String;
+    key::Symbol,
+    name::String,
+    tier::Symbol = :raw,
+    producer::String = "",
+    derived_from::Vector{Symbol} = Symbol[],
+    format::Symbol = :zarr,
+    variables::Vector{String} = String[],
+    spatial_bounds::Tuple{Float64, Float64, Float64, Float64} = (0.0, 0.0, 0.0, 0.0),
+    temporal_coverage::Tuple{DateTime, DateTime} = (DateTime(1970, 1, 1), DateTime(1970, 1, 1)),
+    notes::String = "",
+    compute_hash::Bool = false,
+    save_now::Bool = true
+)::UUID
     entry = DatasetEntry(
         key = key,
         name = name,
@@ -955,20 +1066,41 @@ function geopublish!(catalog::GeoDataCatalog, location::String;
         variables = variables,
         spatial_bounds = spatial_bounds,
         temporal_coverage = temporal_coverage,
-        notes = notes
+        notes = notes,
+        checksum = compute_hash && ispath(location) ?
+            parentmodule(@__MODULE__).LakehouseModule.compute_lakehouse_checksum(location) : ""
     )
-    return geopublish!(catalog, entry; save_now=save_now)
+    return publish_dataset!(catalog, entry; save_now = save_now)
 end
 
 """
-    geofetch(catalog::GeoDataCatalog, key::Symbol) -> DatasetEntry
+    fetch_catalog_dataset(catalog::GeoDataCatalog, key::Symbol) -> DatasetEntry
 
 Fetch a registered dataset entry by key, recording the access count.
 """
-function geofetch(catalog::GeoDataCatalog, key::Symbol)::DatasetEntry
+function fetch_catalog_dataset(catalog::GeoDataCatalog, key::Symbol)::DatasetEntry
     entry = get_dataset_by_key(catalog, key)
     access_dataset!(catalog, entry.uuid)
     return entry
+end
+
+"""
+    dataset_location(entry::DatasetEntry) -> String
+
+Resolve the filesystem path for a dataset entry.
+If `entry.location` is already an absolute path, it is returned normalized.
+If `entry.location` is a relative path, it is resolved against `lakehouse_dir()`.
+Returns an empty string if `entry.location` is empty.
+"""
+function dataset_location(entry::DatasetEntry)::String
+    loc = entry.location
+    if isempty(loc)
+        return ""
+    end
+    if isabspath(loc)
+        return normpath(loc)
+    end
+    return normpath(joinpath(parentmodule(@__MODULE__).lakehouse_dir(), loc))
 end
 
 # ============================================================================
@@ -976,22 +1108,12 @@ end
 # ============================================================================
 
 """
-    lakehouse_root_dir() -> String
-
-Return root storage directory for Tethys lakehouse repository.
-Defaults to `~/.geodata`.
-"""
-function lakehouse_root_dir()
-    return get(ENV, "GEODATA_LAKEHOUSE_ROOT", joinpath(homedir(), ".geodata"))
-end
-
-"""
     default_catalog_path() -> String
 
-Get the default path for the Tethys catalog file.
+Path of the single shared catalog: `projects/lakehouse/catalog.toml`.
 """
 function default_catalog_path()
-    return joinpath(lakehouse_root_dir(), "catalog.json")
+    return joinpath(parentmodule(@__MODULE__).lakehouse_dir(), "catalog.toml")
 end
 
 """
@@ -1029,25 +1151,22 @@ end
 # Export Public Interface
 # ============================================================================
 
-const DatasetCatalog = GeoDataCatalog
-
 export GeoDataCatalog,
-       DatasetCatalog,
        DatasetEntry,
        CatalogStats,
        
        # Construction and persistence
        default_catalog_path,
-       lakehouse_root_dir,
        load_catalog!,
        save_catalog,
-       
+              
        # Catalog modification & lakehouse publishing
        register_dataset!,
        unregister_dataset!,
        update_dataset!,
-       geopublish!,
-       geofetch,
+       publish_dataset!,
+       fetch_catalog_dataset,
+       dataset_location,
        
        # Query and discovery
        get_dataset,
@@ -1069,6 +1188,7 @@ export GeoDataCatalog,
        # Global catalog
        get_global_catalog,
        init_global_catalog!
+
 
 end # module CatalogModule
 

@@ -20,7 +20,6 @@ using Interpolations
 
 export
     slice,
-    select_values,
     values_at,
     build_index,
     join_datasets,
@@ -43,7 +42,7 @@ export
 """
     DimSelection
 
-How a keyword argument to `slice`/`select_values` was interpreted.
+How a keyword argument to `slice` was interpreted.
 
 - `Bounded{UnitRange{Int}}` - `dim = (lo, hi)`: the index range between the two
   coordinates, both bounds snapped to the nearest contained coordinate.
@@ -200,18 +199,6 @@ function _apply_selection(ga::GeoArray, bounded::Dict{Symbol, <:DimSelection},
 end
 
 # ============================================================
-# Selection (exact/nearest values)
-# ============================================================
-
-"""
-    select_values(ds::GeoDataset; kwargs...) -> GeoDataset
-
-Select specific coordinate values (nearest or exact match).
-Like `slice` but intended for discrete value selection.
-"""
-function select_values(ds::GeoDataset; kwargs...)
-    slice(ds; kwargs...)
-end
 
 # ============================================================
 # Point value queries
@@ -380,7 +367,7 @@ function join_datasets(dss::Vector{GeoDataset}; on::Vector{Symbol}, how::Symbol=
             haskey(ds.coords, dim) || error(
                 "Dataset $i has no coordinate for :$dim, so the datasets cannot be " *
                 "joined on it. Joining on requires every dataset to declare that " *
-                "coordinate; use geojoin with a different `on` for a schema-level union.")
+                "coordinate; use join_datasets with a different `on` for a schema-level union.")
         end
         allvecs = [vec(Float64.(ds.coords[dim].data)) for ds in dss]
         if how === :inner

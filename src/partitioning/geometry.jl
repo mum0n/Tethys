@@ -313,7 +313,7 @@ function poly_xy(poly)
     return xs, ys
 end
 
-const _poly_xy = poly_xy
+
 
 """
     centroids_xy(centroids)
@@ -337,7 +337,7 @@ function centroids_xy(centroids)
     return xs, ys
 end
 
-const _centroids_xy = centroids_xy
+
 
 """
     extract_polygons(au)
@@ -376,7 +376,7 @@ function extract_polygons(au)
     ))
 end
 
-const _extract_polygons = extract_polygons
+
 
 """
     extract_centroids(au)
@@ -415,7 +415,7 @@ function extract_centroids(au)
     ))
 end
 
-const _extract_centroids = extract_centroids
+
 
 """
     build_spatial_domain_grid(coords; grid_res=150, ext_factor=0.05, domain_bbox=nothing)
@@ -462,7 +462,7 @@ function build_spatial_domain_grid(
     return grid_x, grid_y
 end
 
-const _build_spatial_domain_grid = build_spatial_domain_grid
+
 
 """
     reconstruct_spatial_surface(coords, values; grid_res=150, ext_factor=0.05,
@@ -601,6 +601,6 @@ function reconstruct_spatial_surface(
     return (grid_x = grid_x, grid_y = grid_y, surface = surface_z)
 end
 
-const _reconstruct_spatial_surface = reconstruct_spatial_surface
+
 
 

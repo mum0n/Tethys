@@ -1,4 +1,4 @@
-export aggregate_dataset, geoaggregate
+export aggregate_dataset
 
 """
     aggregate_dataset(ds::GeoDataset; dim::Symbol, func::Function) -> GeoDataset
@@ -12,4 +12,4 @@ unchanged rather than dropped, and the reduction is recorded in `attrs["reduced"
 aggregate_dataset(ds::GeoDataset; dim::Symbol, func::Function) =
     aggregate(ds; dim = dim, func = func)
 
-const geoaggregate = aggregate_dataset
+

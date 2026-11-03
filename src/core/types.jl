@@ -286,7 +286,8 @@ Base.getindex(ds::GeoDataset, var_name::String) = ds.variables[var_name]
 Base.haskey(ds::GeoDataset, var_name::String) = haskey(ds.variables, var_name)
 Base.keys(ds::GeoDataset) = (keys(ds.variables)..., keys(ds.coords)...)
 Base.values(ds::GeoDataset) = (values(ds.variables)..., values(ds.coords)...)
-Base.iterate(ds::GeoDataset, state = nothing) =
-    iterate(pairs(merge(ds.variables, ds.coords)), state)
+Base.isempty(ds::GeoDataset) = isempty(ds.variables) && isempty(ds.coords)
+Base.iterate(ds::GeoDataset) = iterate(pairs(merge(ds.variables, ds.coords)))
+Base.iterate(ds::GeoDataset, state) = iterate(pairs(merge(ds.variables, ds.coords)), state)
 
 end # module Types

@@ -180,7 +180,7 @@ end
 Create a Zarr store whose variables have their FINAL SHAPE and no data in them, and
 return the group so the caller can write into the arrays as it goes.
 
-`geosave` cannot do this. It creates each variable's array with the right shape and
+`save_dataset` cannot do this. It creates each variable's array with the right shape and
 chunking, and then writes the whole of the caller's array into it -- so a store of
 `nx × ny × nz × nt` values costs that much host memory at once, and that much disk,
 before a single value has been produced. For a store that is filled a slice at a time
@@ -201,7 +201,8 @@ template-created store the same way it reads a saved one:
 function create_zarr_template(uri::AbstractString;
                               dims::Dict{Symbol, Dimension},
                               attrs::Dict{String, Any} = Dict{String, Any}(),
-                              variables::Vector{<:Tuple{String, Tuple, Vector{String}, Any}})
+                              variables::Vector{<:Tuple{String, Tuple, Vector{String}, Any}},
+                              compressor = nothing)
     path = strip_scheme(uri)
     isdir(path) && rm(path; recursive = true)
     g = zgroup(path; attrs = merge(_dimension_record(dims), attrs))
@@ -217,9 +218,11 @@ function create_zarr_template(uri::AbstractString;
 
     for (name, shape, dim_names, chunks) in variables
         chosen = isnothing(chunks) ? default_chunks(shape) : Tuple(chunks)
+        kw = isnothing(compressor) ? (;) : (; compressor = compressor)
         zcreate(Float32, g, name, shape...;
                 chunks = chosen,
-                attrs = Dict{String, Any}("_ARRAY_DIMENSIONS" => [String(n) for n in dim_names]))
+                attrs = Dict{String, Any}("_ARRAY_DIMENSIONS" => [String(n) for n in dim_names]),
+                kw...)
     end
 
     return g

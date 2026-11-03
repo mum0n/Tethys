@@ -439,6 +439,6 @@ function extract_graph_edges_and_degrees(g, S::Integer = 0)
     ))
 end
 
-const _extract_graph_edges_and_degrees = extract_graph_edges_and_degrees
+
 
 

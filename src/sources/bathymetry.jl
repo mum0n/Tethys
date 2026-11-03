@@ -54,7 +54,7 @@ function fetch_erddap_bathymetry(;
     # re-downloading a gridded product to rebuild an identical store is wasted work.
     if !force && is_cached(output_path)
         verbose && println("Using cached bathymetry at $(output_path)")
-        return geoload(output_path; backend = backend)
+        return load_dataset(output_path; backend = backend)
     end
 
     erddap_vars = Dict(
@@ -83,9 +83,9 @@ function fetch_erddap_bathymetry(;
     scratch = joinpath(dirname(output_path), ".bathymetry-$(dataset_id).nc")
     download_to_path(url, scratch; verbose = verbose, retries = 2)
     # Load the downloaded NetCDF and convert to GeoDataset
-    ds = geoload(scratch; backend=:ncdatasets)
+    ds = load_dataset(scratch; backend=:ncdatasets)
     # Save as Zarr (or other backend)
-    geosave(output_path, ds; backend=backend, overwrite = force)
+    save_dataset(output_path, ds; backend=backend, overwrite = force)
     rm(scratch, force=true)
     verbose && println("Saved bathymetry to $(output_path)")
     return ds
@@ -144,7 +144,6 @@ function load_bathymetry(filepath::AbstractString; backend = nothing)
     return load_dataset(filepath; backend = backend)
 end
 
-const load_bathymetry_geodata = load_bathymetry
 
 """
     save_bathymetry(ds::GeoDataset, filepath::AbstractString; backend=nothing) -> String
@@ -158,7 +157,6 @@ function save_bathymetry(ds::GeoDataset, filepath::AbstractString; backend = not
     return filepath
 end
 
-const save_bathymetry_geodata = save_bathymetry
 
 function regrid_bathymetry_from_etopo(; lon_range::Tuple{Real, Real} = (-71.0, -53.0),
     lat_range::Tuple{Real, Real} = (40.0, 48.5),
@@ -248,7 +246,7 @@ function _etopo_from_store_tile(; lon_range::Tuple{Real, Real},
     if tile === nothing && !isempty(tiles)
         tile = first(sort(tiles))
     end
-    # Not in the store: return `nothing` so the caller can fall back to a GeoDataSources
+    # Not in the store: return `nothing` so the caller can fall back to a Tethys
     # download (store first, then fetch) rather than aborting the run.
     if tile === nothing
         verbose && println("ETOPO: no tile in the Tethys store covers this domain.")
@@ -581,7 +579,7 @@ function bathymetry_dataset(; source = nothing,
     if output_path !== nothing && !force && is_cached(destination)
         verbose && println("Using existing bathymetry store: $(destination) " *
                            "(source $(resolved))")
-        return geoload(destination)
+        return load_dataset(destination)
     end
 
     # The fetchers all require a real path, because they all download to a file before they
@@ -592,14 +590,14 @@ function bathymetry_dataset(; source = nothing,
 
     ds = if resolved === :etopo
         # Store first: the cached relief tile is subset to the domain. If the store has no
-        # covering tile, download via GeoDataSources' ERDDAP choice (which caches to
+        # covering tile, download via Tethys' ERDDAP choice (which caches to
         # `destination`). Either way the run's cached sea floor ends up at `destination`.
         d = _etopo_from_store_tile(; lon_range = lon_range, lat_range = lat_range, verbose = verbose)
         if d !== nothing
-            # The format follows the name, as it does everywhere else: `geosave` infers the
+            # The format follows the name, as it does everywhere else: `save_dataset` infers the
             # backend from the extension. Forcing NetCDF here wrote a NetCDF *file* to a
             # destination named `.zarr`, which the next reader opens as a directory.
-            geosave(destination, d; overwrite = true)
+            save_dataset(destination, d; overwrite = true)
             d
         else
             verbose && println("ETOPO: downloading via ERDDAP (store has no covering tile)...")

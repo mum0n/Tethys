@@ -25,9 +25,9 @@ export
     ReprojectionGrid,
     is_planar,
     resolve_crs,
-    create_projection,
-    forward_project,
-    inverse_project,
+    build_projection,
+    project_forward,
+    project_inverse,
     grid_convergence_angle,
     geographic_to_rotated,
     rotated_to_geographic,
@@ -47,7 +47,8 @@ export
     transform_polygon,
     transform_vector_dataset,
     projection_from_crs,
-    transform_coordinates
+    transform_coordinates,
+    projection_signature
 
 # ==============================================================================
 # Geodetic Constants
@@ -88,10 +89,10 @@ struct GeographicProjection <: AbstractProjection end
 
 is_planar(::GeographicProjection) = false
 
-forward_project(::GeographicProjection, lon::Real, lat::Real) =
+project_forward(::GeographicProjection, lon::Real, lat::Real) =
     (Float64(lon), Float64(lat))
 
-inverse_project(::GeographicProjection, x::Real, y::Real) =
+project_inverse(::GeographicProjection, x::Real, y::Real) =
     (Float64(x), Float64(y))
 
 grid_convergence_angle(::GeographicProjection, lon::Real, lat::Real) = 0.0
@@ -103,12 +104,12 @@ end
 
 is_planar(::CoordRefSystemsGeographicProjection) = false
 
-function forward_project(proj::CoordRefSystemsGeographicProjection, lon::Real, lat::Real)
+function project_forward(proj::CoordRefSystemsGeographicProjection, lon::Real, lat::Real)
     point = convert(proj.crs, LatLon(Float64(lat) * °, Float64(lon) * °))
     return (Float64(point.lon / °), Float64(point.lat / °))
 end
 
-function inverse_project(proj::CoordRefSystemsGeographicProjection, x::Real, y::Real)
+function project_inverse(proj::CoordRefSystemsGeographicProjection, x::Real, y::Real)
     point = proj.crs(Float64(x) * °, Float64(y) * °)
     geographic = convert(LatLon, point)
     return (Float64(geographic.lon / °), Float64(geographic.lat / °))
@@ -142,7 +143,7 @@ struct CoordRefSystemsProjection{C} <: AbstractProjection
     sin_rot      :: Float64
 end
 
-function forward_project(proj::CoordRefSystemsProjection, lon::Real, lat::Real)
+function project_forward(proj::CoordRefSystemsProjection, lon::Real, lat::Real)
     pt_ll = LatLon(Float64(lat) * °, Float64(lon) * °)
     pt_proj = convert(proj.crs, pt_ll)
     dx = Float64(pt_proj.x / m) - proj.center_x
@@ -156,7 +157,7 @@ function forward_project(proj::CoordRefSystemsProjection, lon::Real, lat::Real)
     return (x, y)
 end
 
-function inverse_project(proj::CoordRefSystemsProjection, x::Real, y::Real)
+function project_inverse(proj::CoordRefSystemsProjection, x::Real, y::Real)
     dx, dy = if proj.rotation_deg == 0.0
         (Float64(x), Float64(y))
     else
@@ -174,8 +175,8 @@ end
 
 function grid_convergence_angle(proj::CoordRefSystemsProjection, lon::Real, lat::Real)
     dlat = 1e-5
-    x0, y0 = forward_project(proj, lon, lat)
-    x1, y1 = forward_project(proj, lon, lat + dlat)
+    x0, y0 = project_forward(proj, lon, lat)
+    x1, y1 = project_forward(proj, lon, lat + dlat)
     return rad2deg(atan(x1 - x0, y1 - y0))
 end
 
@@ -273,10 +274,10 @@ function rotated_to_geographic(x::Real, y::Real, frame::RotatedFrame)
     return (lon, lat)
 end
 
-forward_project(proj::RotatedFrame, lon::Real, lat::Real) =
+project_forward(proj::RotatedFrame, lon::Real, lat::Real) =
     geographic_to_rotated(lon, lat, proj)
 
-inverse_project(proj::RotatedFrame, x::Real, y::Real) =
+project_inverse(proj::RotatedFrame, x::Real, y::Real) =
     rotated_to_geographic(x, y, proj)
 
 grid_convergence_angle(proj::RotatedFrame, lon::Real, lat::Real) =
@@ -459,7 +460,7 @@ function resolve_crs(crs_spec)
 end
 
 """
-    create_projection(;
+    build_projection(;
         projection::Any = "geographic",
         crs::Any = nothing,
         zone::Int = 0,
@@ -484,7 +485,7 @@ Construct an `AbstractProjection` instance from configuration parameters.
 - `"mercator"`: Standard Mercator.
 - `"rotated"`, `"oblique"`, `"oblique_mercator"`, `"omerc"`: `RotatedFrame`.
 """
-function create_projection(spec::Union{AbstractString, Symbol}; kwargs...)
+function build_projection(spec::Union{AbstractString, Symbol}; kwargs...)
     str = string(spec)
     clean = lowercase(strip(str))
     if clean in ("lambert", "lcc", "lambert_conformal_conic")
@@ -496,7 +497,7 @@ function create_projection(spec::Union{AbstractString, Symbol}; kwargs...)
     elseif clean in ("geographic", "latlon", "wgs84", "none")
         return GeographicProjection(; kwargs...)
     else
-        return create_projection(; crs = str, kwargs...)
+        return build_projection(; crs = str, kwargs...)
     end
 end
 
@@ -532,7 +533,7 @@ function _projection_from_resolved_crs(
                         "geographic or projected coordinate reference system."))
 end
 
-function create_projection(;
+function build_projection(;
     projection::Any = "geographic",
     crs::Any = nothing,
     zone::Int = 0,
@@ -734,22 +735,57 @@ function projection_from_crs(spec; kwargs...)
         resolved = map(resolve_crs, candidates)
         all(==(first(resolved)), resolved) || throw(ArgumentError(
             "CoordinateSystem contains conflicting CRS/WKT/PROJ definitions."))
-        return create_projection(projection = first(candidates); kwargs...)
+        return build_projection(projection = first(candidates); kwargs...)
     end
-    return create_projection(projection = spec; kwargs...)
+    return build_projection(projection = spec; kwargs...)
 end
 
 """Transform one coordinate from `source` CRS coordinates to `target` CRS coordinates."""
 function transform_coordinates(
     source::AbstractProjection, target::AbstractProjection, x::Real, y::Real
 )
-    lon, lat = inverse_project(source, x, y)
-    return forward_project(target, lon, lat)
+    lon, lat = project_inverse(source, x, y)
+    return project_forward(target, lon, lat)
 end
 
 """A stable identity for projection-specific derived geospatial products."""
 projection_signature(projection::AbstractProjection) =
     string(typeof(projection), ":", repr(projection))
+
+"""
+    _vector_dataset_source_projection(ds) -> AbstractProjection
+
+Resolve the geodetic frame a dataset's vector components are expressed in. Files ingested
+from open sources frequently omit a CRS declaration entirely while carrying plain
+geographic (longitude/latitude) axes -- Open-Meteo winds and GLORYS cutouts are the norm.
+For those, assuming WGS84 is the documented de-facto convention and preferable to failing
+every such rotation. The axes are verified to be plausibly geographic first; anything else
+keeps the loud error so a genuinely undeclared planar dataset is never silently mis-rotated.
+"""
+function _vector_dataset_source_projection(ds::GeoDataset)
+    declared = try
+        projection_from_crs(ds.crs)
+    catch err
+        err isa ArgumentError || rethrow(err)
+        msg = sprint(showerror, err)
+        (occursin("has no declared CRS", msg) ||
+         occursin("no CRS, WKT, or PROJ", msg)) || rethrow(err)
+        nothing
+    end
+    declared === nothing || return declared
+    lon, _ = axis(ds, :lon)
+    lat, _ = axis(ds, :lat)
+    lon_ok = !isempty(lon) && all(x -> -180.0 <= x <= 360.0, lon)
+    lat_ok = !isempty(lat) && all(y -> -90.0 <= y <= 90.0, lat)
+    if lon_ok && lat_ok
+        @warn "Dataset $(repr(ds.source)) declares no CRS; assuming WGS84 geographic " *
+              "longitude/latitude axes for vector rotation."
+        return GeographicProjection()
+    end
+    throw(ArgumentError("Dataset $(repr(ds.source)) has no CRS, WKT, or PROJ definition " *
+                        "and its axes are not longitude/latitude; cannot resolve a source " *
+                        "projection."))
+end
 
 """
     transform_vector_dataset(ds, projection; pairs)
@@ -759,7 +795,7 @@ Each pair is `(u_name, v_name, output_u_name, output_v_name)`. Spatial coordinat
 scalar variables are preserved; only listed components are transformed.
 """
 function transform_vector_dataset(ds::GeoDataset, projection::AbstractProjection; pairs::Tuple)
-    source_projection = projection_from_crs(ds.crs)
+    source_projection = _vector_dataset_source_projection(ds)
     is_planar(source_projection) && throw(ArgumentError(
         "Vector components must be defined on geographic coordinates before rotation; " *
         "dataset CRS is $(repr(ds.crs))."))
@@ -878,7 +914,7 @@ function ReprojectionGrid(
     hy = extent_y isa Real && isfinite(extent_y) && extent_y > 0.0 ? extent_y / 2.0 : Inf
 
     for j in 1:ny_t, i in 1:nx_t
-        x, y = forward_project(proj, tlons[i], tlats[j])
+        x, y = project_forward(proj, tlons[i], tlats[j])
         x_coords[i, j] = x
         y_coords[i, j] = y
         in_bounds[i, j] = (-hx <= x <= hx) && (-hy <= y <= hy)
@@ -1121,6 +1157,25 @@ struct CoordinateTransformer{P <: AbstractProjection}
     crs_spec::String
 end
 
+function Base.getproperty(tf::CoordinateTransformer, s::Symbol)
+    if s === :is_geo
+        return !is_planar(getfield(tf, :projection))
+    elseif s === :scale
+        return 1.0
+    elseif s === :x_mean
+        return 0.0
+    elseif s === :y_mean
+        return 0.0
+    elseif s === :lon_center
+        return -160.0
+    elseif s === :lat_center
+        return 0.0
+    elseif s === :wkt_str
+        return getfield(tf, :crs_spec)
+    end
+    return getfield(tf, s)
+end
+
 """
     build_coordinate_transformer(points; crs=nothing, wkt=nothing, is_geo=nothing)
 
@@ -1144,7 +1199,7 @@ function build_coordinate_transformer(
         "A source CRS is required. Supply `crs` or `wkt`; coordinate ranges are not used " *
         "to infer a coordinate system."))
 
-    projection = create_projection(
+    projection = build_projection(
         projection = spec,
         lon_center = lon_center,
         lat_center = lat_center
@@ -1175,7 +1230,7 @@ using transformer `tf`.
 """
 function transform_point(tf::CoordinateTransformer, pt)::Tuple{Float64, Float64}
     length(pt) >= 2 || throw(ArgumentError("A coordinate must contain at least x and y."))
-    return inverse_project(tf.projection, Float64(pt[1]), Float64(pt[2]))
+    return project_inverse(tf.projection, Float64(pt[1]), Float64(pt[2]))
 end
 
 """

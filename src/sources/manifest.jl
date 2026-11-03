@@ -235,7 +235,7 @@ Print a compact table of every declared source, grouped by tier, with an access-
 marker. `show_alternatives = true` also lists each source's fallbacks.
 
 Access is stated as `keyless` (nothing needed but a connection), `needs account` (free but
-requires `~/.copernicusmarine/credentials`), or `local` (shipped with GeoDataSources), so a
+requires `~/.copernicusmarine/credentials`), or `local` (shipped with Tethys), so a
 reader can tell at a glance which sources will work on a fresh checkout.
 """
 function data_summary(io::IO = stdout; show_alternatives::Bool = false)
@@ -250,7 +250,7 @@ function data_summary(io::IO = stdout; show_alternatives::Bool = false)
         end
         access = if !buildable(r.key)
             "UNBUILDABLE"
-        elseif startswith(r.primary, "GeoDataSources tier-1")
+        elseif startswith(r.primary, "Tethys tier-1")
             "local"
         elseif r.keyless
             "keyless"

@@ -45,7 +45,7 @@ function fetch_natural_earth_coastline(;
 )
     if !force && is_cached(output_path)
         verbose && println("Using cached coastline at $(output_path)")
-        return geoload(output_path; backend = backend)
+        return load_dataset(output_path; backend = backend)
     end
 
     res = lowercase(strip(resolution))
@@ -118,17 +118,17 @@ function fetch_natural_earth_coastline(;
     GeoParquet.write(output_path, df, (:geometry,))
     
     # Also load as GeoDataset for immediate use
-    ds = geoload(output_path; backend=backend)
+    ds = load_dataset(output_path; backend=backend)
     
     verbose && println("  kept $(length(rows)) coastline segments -> $(output_path)")
     return ds
 end
 
 """
-    load_coastline_geodata(filepath::AbstractString; backend=:geoparquet) -> GeoDataset
+    load_coastline(filepath::AbstractString; backend=:geoparquet) -> GeoDataset
 
 Load coastline from GeoParquet file.
 """
-function load_coastline_geodata(filepath::AbstractString; backend::Symbol = :geoparquet)
-    return geoload(filepath; backend=backend)
+function load_coastline(filepath::AbstractString; backend::Symbol = :geoparquet)
+    return load_dataset(filepath; backend=backend)
 end

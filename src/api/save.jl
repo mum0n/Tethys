@@ -2,7 +2,7 @@
 High-level API: saving datasets.
 """
 
-export geosave, save_dataset
+export save_dataset
 
 """
     save_dataset(uri::AbstractString, data::GeoDataset; backend=nothing, overwrite=false, kwargs...) -> GeoDataset
@@ -39,12 +39,11 @@ function save_dataset(uri::AbstractString, data::GeoDataset;
     return data
 end
 
-const geosave = save_dataset
 
 """
     _save_with_backend(be, uri, data; kwargs...)
 
-Escape hatch for callers holding a backend already; `geosave` resolves one for you.
+Escape hatch for callers holding a backend already; `save_dataset` resolves one for you.
 """
 _save_with_backend(be::GeoBackend, uri::AbstractString, data::GeoDataset; kwargs...) =
     backend_write(be, strip_scheme(uri), data; kwargs...)

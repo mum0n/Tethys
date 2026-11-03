@@ -2,14 +2,14 @@
 #  storage.jl -- where assimilated data goes, and it is the user's to change
 # ==============================================================================
 #
-#  Every product GeoDataSources assimilates -- bathymetry, coastline, winds, WOA23,
+#  Every product Tethys assimilates -- bathymetry, coastline, winds, WOA23,
 #  boundary physics, tides -- is kept in ONE central, shared registry rather than in
 #  each run's private `outputs/<scenario>/inputs/`. A dataset is fetched once per
 #  machine and reused across scenarios, regions and halves, which is the whole point
 #  of a lakehouse.
 #
 #  The location is not a constant buried in code. It is read at call time from
-#  `default_storage.toml` beside this package (`GeoDataSources/default_storage.toml`),
+#  `default_storage.toml` beside this package (`Tethys/default_storage.toml`),
 #  so an operator relocates the registry by editing one file -- no recompile, no
 #  environment variables. Read at call time (not baked into the precompiled image) is
 #  what makes a user edit take effect on the next assimilation.
@@ -20,17 +20,23 @@
 
 The parsed assimilation-storage configuration, i.e. `default_storage.toml` beside this
 package. Returns an empty dict if the file is missing or unparseable, so the built-in
-defaults in `store_root()`/`read_config_bool` apply rather than a hard failure.
+defaults from `storage_option` apply.
 """
 function storage_config()::Dict{String, Any}
-    path = joinpath(dirname(@__DIR__), "default_storage.toml")
-    isfile(path) || return Dict{String, Any}()
-    try
-        parsed = TOML.parsefile(path)
-        return haskey(parsed, "storage") ? parsed["storage"]::Dict{String, Any} : Dict{String, Any}()
-    catch
-        return Dict{String, Any}()
+    path = joinpath(@__DIR__, "..", "..", "default_storage.toml")
+    isfile(path) || throw(ArgumentError(
+        "Storage configuration file not found: $path. " *
+        "Create it (see the template in the Tethys package) to declare store_root."
+    ))
+    parsed = try
+        TOML.parsefile(path)
+    catch e
+        throw(ArgumentError("Failed to parse storage configuration $path: $e"))
     end
+    haskey(parsed, "storage") || throw(ArgumentError(
+        "Storage configuration $path is missing the [storage] table."
+    ))
+    return parsed["storage"]::Dict{String, Any}
 end
 
 """
@@ -38,24 +44,32 @@ end
 
 Path to the user-editable stub config, so the error message can name it.
 """
-storage_file_path() = joinpath(dirname(@__DIR__), "default_storage.toml")
+storage_file_path() = normpath(joinpath(@__DIR__, "..", "..", "default_storage.toml"))
 
 """
     store_root() -> String
 
 The central registry every assimilated product lives under. Configured by
-`default_storage.toml [storage] store_root`, resolved relative to the GeoDataSources
+`default_storage.toml [storage] store_root`, resolved relative to the Tethys
 package directory (so a relative value is stable regardless of the caller's working
 directory). Defaults to `../lakehouse/Tethys`, which from this package is the
 workspace's `projects/lakehouse/Tethys`.
 """
 function store_root()::String
     cfg = storage_config()
-    if haskey(cfg, "store_root") && !isempty(String(cfg["store_root"]))
-        root = String(cfg["store_root"])
-        return isabspath(root) ? root : abspath(dirname(@__DIR__), root)
+    haskey(cfg, "store_root") || throw(ArgumentError(
+        "Storage configuration is missing [storage].store_root. " *
+        "Set it in $(storage_file_path())."
+    ))
+    root = String(cfg["store_root"])
+    isempty(root) && throw(ArgumentError(
+        "[storage].store_root must not be empty in $(storage_file_path())."
+    ))
+    if isabspath(root)
+        return root
     end
-    return lakehouse_dir("Tethys")
+    base = dirname(abspath(storage_file_path()))
+    return normpath(joinpath(base, root))
 end
 
 """

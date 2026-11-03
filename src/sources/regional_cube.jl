@@ -312,7 +312,7 @@ function assimilate_regional_cube(config::RegionalCubeConfig; verbose::Bool = tr
         elev = zeros(Float32, n_lon, n_lat)
         if is_cached(bathy_cache)
             try
-                ds_b = geoload(bathy_cache)
+                ds_b = load_dataset(bathy_cache)
                 elev_in = Float64.(vec(ds_b.variables["elevation"].data))
                 lons_in = axis(ds_b, :lon)
                 lats_in = axis(ds_b, :lat)
@@ -371,8 +371,8 @@ function assimilate_regional_cube(config::RegionalCubeConfig; verbose::Bool = tr
             path = fetch_input(key, dirname(config.output_path);
                                target_lon = lon_coords, target_lat = lat_coords)
         end
-        ds = geoload(path)
-        ds = geoslice_bbox(ds; lon_range = config.lon_range, lat_range = config.lat_range)
+        ds = load_dataset(path)
+        ds = slice_dataset_bbox(ds; lon_range = config.lon_range, lat_range = config.lat_range)
         for variable in variables
             chosen = _cube_field_name(ds, variable)
             if chosen === nothing

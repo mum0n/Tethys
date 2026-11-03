@@ -159,8 +159,8 @@ function fetch_woa23(;
                 # MB and must not land in the OS temp directory.
                 scratch = joinpath(output_dir, ".woa23-$(variable_letter)$(month_str).nc")
                 download_to_path(url, scratch; verbose = verbose)
-                ds = geoload(scratch; backend = :ncdatasets)
-                geosave(out_path, ds; backend = backend)
+                ds = load_dataset(scratch; backend = :ncdatasets)
+                save_dataset(out_path, ds; backend = backend)
                 rm(scratch, force = true)
                 verbose && println("  -> Saved to $(out_path)")
                 downloaded = true
@@ -191,7 +191,7 @@ function fetch_woa23(;
             end
         end
 
-        ds = geoload(filepath)
+        ds = load_dataset(filepath)
         # Name the variable rather than take the first one the store happens to hold. The
         # fallback read whatever `first(keys(...))` returned, which on a store holding
         # `grid_mapping` (a 0-D scalar) is not a field at all, and the failure surfaced much
