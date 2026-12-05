@@ -11,7 +11,7 @@ The library is organized into five operational subsystems:
 ```
 Tethys
 ├── Core
-│   ├── Types           # GeoDataset, GeoArray, Dimension, CoordinateSystem
+│   ├── Types           # TethysDataset, TethysArray, Dimension, CoordinateSystem
 │   ├── Operations      # Slicing, sampling, joining, aggregation, dimension permutation
 │   ├── CRS             # CoordRefSystems integration, UTM, LCC, Mercator, rotated frames
 │   ├── Landmask        # Ray-casting, polygon clipping, buffer zones, marine masking
@@ -21,17 +21,18 @@ Tethys
 ├── Storage
 │   ├── StorageRegistry # Format registration, scheme parsing, backend lookup
 │   ├── ZarrBackend     # Chunked, compressed N-dimensional array storage (Zarr.jl)
-│   ├── NCDatasets      # NetCDF-4 and NCZarr storage interfaces (NCDatasets.jl)
+│   ├── Zarr            # Chunked Zarr and NCZarr storage interfaces (Zarr.jl)
+│   ├── NCDatasets      # NetCDF-4 / HDF5 storage interface (NCDatasets.jl)
 │   └── GeoParquet      # Columnar partitioned tabular and track storage (Parquet2.jl)
 ├── API
 │   ├── Unified Dataset # load_dataset, save_dataset, slice_dataset, sample_dataset, regrid_dataset
-│   ├── GeoStorage      # Hierarchical group and variable lakehouse read/write engine
+│   ├── TethysStorage      # Hierarchical group and variable lakehouse read/write engine
 │   └── RunState        # Deterministic cache invalidation and artifact management
 ├── Sources
 │   ├── Manifest        # Provenance registry, SHA-256 verification, data declarations
 │   ├── Fetchers        # ETOPO, CHS, GLORYS, WOA23, Open-Meteo, TPXO9, Natural Earth
 │   ├── RegionalCube    # 4D spatiotemporal oceanographic assimilation pipeline
-│   ├── Catalog         # GeoDataCatalog, DatasetEntry, search, metadata serialization
+│   ├── Catalog         # TethysDataCatalog, DatasetEntry, search, metadata serialization
 │   └── Lakehouse       # Medallion directory layout (bronze, silver, gold)
 └── Partitioning
     ├── SpatialUnits    # Hexagonal, CVT (Lloyd's relaxation), KVT, QVT, BVT, AVT, lattice
@@ -64,33 +65,36 @@ The data abstraction decouples physical array layouts from geospatial coordinate
 ### `Dimension`
 Defines an axis of an N-dimensional array:
 - `name::Symbol`: Axis identifier (e.g., `:lon`, `:lat`, `:time`, `:depth`).
-- `size::Int`: Number of elements along the dimension.
-- `coords::Any`: Ordered coordinate tick vector or range.
+- `size::Union{Int, Nothing}`: Number of elements along the dimension.
+- `coords::Union{AbstractVector, Nothing}`: Ordered coordinate tick vector or range.
+- `units::Union{String, Nothing}`: CF-compliant unit string.
+- `standard_name::Union{String, Nothing}`: CF-compliant standard name.
 - `dim_type::DimensionType`: Classification as `DIM_SPATIAL`, `DIM_TEMPORAL`, `DIM_PARAMETRIC`, or `DIM_GENERIC`.
-- `metadata::Dict{String, Any}`: Unit strings, calendar designations, and descriptions.
+- `calendar::Union{String, Nothing}`: Calendar designation for temporal axes.
+- `is_unlimited::Bool`: Flags record/unlimited dimensions.
 
 ### `CoordinateSystem`
 Carries coordinate system metadata:
-- `crs::String`: EPSG code (e.g., `"EPSG:4326"`, `"EPSG:32620"`), WKT string, or PROJ string.
-- `datum::String`: Geodetic reference datum (e.g., `"WGS84"`).
-- `is_geographic::Bool`: Flags angular coordinates versus projected metric coordinates.
+- `crs::String`: EPSG code (e.g., `"EPSG:4326"`, `"EPSG:32620"`) or identifier.
+- `proj4::Union{String, Nothing}`: PROJ4 definition string.
+- `wkt::Union{String, Nothing}`: Well-Known Text (WKT) CRS string.
 
-### `GeoArray{T, N}`
-Wraps an $N$-dimensional array with metadata:
-- `data::AbstractArray{T, N}`: Numerical tensor (in-memory `Array` or memory-mapped Zarr slice).
-- `dims::Vector{Dimension}`: Vector of $N$ axis definitions matching `size(data)`.
+### `TethysArray{T, N, A <: AbstractArray{T, N}} <: AbstractArray{T, N}`
+Wraps an $N$-dimensional array with metadata and implements the standard `AbstractArray` interface:
+- `data::A`: Numerical tensor (`AbstractArray{T, N}`).
+- `dims::NTuple{N, Dimension}`: Tuple of $N$ axis definitions matching `size(data)`.
 - `crs::CoordinateSystem`: Coordinate reference system of spatial axes.
-- `metadata::Dict{String, Any}`: Variable-level attributes (long name, standard units, missing values).
+- `attrs::Dict{String, Any}`: Variable-level attributes (long name, standard units, missing values).
 
-### `GeoDataset`
+### `TethysDataset`
 Multi-variable container corresponding to an oceanographic state:
-- `variables::Dict{String, GeoArray}`: Named data arrays sharing or spanning coordinate subsets.
-- `coords::Dict{Symbol, GeoArray}`: 1D coordinate vectors.
+- `variables::Dict{String, TethysArray}`: Named data arrays sharing or spanning coordinate subsets.
+- `coords::Dict{Symbol, TethysArray}`: 1D coordinate vectors.
 - `dims::Dict{Symbol, Dimension}`: Master dictionary of dimension specifications.
 - `crs::CoordinateSystem`: Global dataset CRS.
-- `metadata::Dict{String, Any}`: Global attributes (source URL, processing history, conventions).
-- `backend::Union{GeoBackend, Nothing}`: Underlying persistence driver.
-- `uri::String`: Storage location (URI or filesystem path).
+- `attrs::Dict{String, Any}`: Global attributes (source URL, processing history, conventions).
+- `backend::Any`: Underlying persistence driver.
+- `source::String`: Storage location (URI or filesystem path).
 
 ```julia
 using Tethys
@@ -100,22 +104,25 @@ d_lon = Dimension(name = :lon, size = 100, coords = range(-65.0, -60.0, length =
 d_lat = Dimension(name = :lat, size = 80, coords = range(42.0, 46.0, length = 80))
 d_time = Dimension(name = :time, size = 12, coords = 1:12, dim_type = DIM_TEMPORAL)
 
-# Allocating GeoArray
+# Allocating TethysArray
 temp_data = rand(Float32, 100, 80, 12)
-temp_arr = GeoArray(
+temp_arr = TethysArray(
     temp_data;
     dims = [d_lon, d_lat, d_time],
     crs = CoordinateSystem(crs = "EPSG:4326"),
-    metadata = Dict("units" => "degC", "long_name" => "Potential Temperature")
+    attrs = Dict("units" => "degC", "long_name" => "Potential Temperature")
 )
 
-# Bundling into GeoDataset
-ds = GeoDataset(
-    Dict("temperature" => temp_arr),
-    Dict(:lon => GeoArray(collect(d_lon.coords); dims = [d_lon]),
-         :lat => GeoArray(collect(d_lat.coords); dims = [d_lat]),
-         :time => GeoArray(collect(1:12); dims = [d_time])),
-    Dict(:lon => d_lon, :lat => d_lat, :time => d_time)
+# Bundling into TethysDataset
+ds = TethysDataset(;
+    variables = Dict("temperature" => temp_arr),
+    coords = Dict(
+        :lon => TethysArray(collect(d_lon.coords); dims = [d_lon]),
+        :lat => TethysArray(collect(d_lat.coords); dims = [d_lat]),
+        :time => TethysArray(collect(1:12); dims = [d_time])
+    ),
+    dims = Dict(:lon => d_lon, :lat => d_lat, :time => d_time),
+    crs = CoordinateSystem(crs = "EPSG:4326")
 )
 ```
 
@@ -123,12 +130,32 @@ ds = GeoDataset(
 
 ## Storage Backends and Hierarchical Lakehouse
 
-`Tethys.jl` persists spatial cubes using chunked and columnar storage technologies.
+`Tethys.jl` persists spatial cubes, tabular point data, and nested scientific containers using chunked and columnar storage technologies.
 
 ### Storage Backends
-- **`:zarr`**: Compressed chunked N-dimensional directory store, ideal for 3D/4D spatial hydrodynamic simulations and raster data.
-- **`:ncdatasets`**: NetCDF-4 / HDF5 and NCZarr driver via `NCDatasets.jl`.
+- **`:zarr`**: Compressed chunked N-dimensional directory store, ideal for 3D/4D spatial hydrodynamic simulations, raster data, and hierarchical nested containers.
+- **`:ncdatasets`**: NetCDF-4 / HDF5 driver via `NCDatasets.jl` (`:nczarr` is routed through `ZarrBackend`).
 - **`:geoparquet`**: Columnar table format via `Parquet2.jl` for point observations, biological survey tows, and Lagrangian particle trajectories.
+- **`:arrow`**: Apache Arrow IPC format via `Arrow.jl` (`.arrow`, `.feather`, `arrow://`, `feather://`) for zero-copy tabular data, ragged-list columns, and self-contained nested containers.
+
+### Unified Data Persistence (`write_data` / `read_data`)
+`TethysDataset`, `Dict`, `NamedTuple`, `DataFrame`, and ragged `Vector{Vector{<:Real}}` structures can be persisted without `JLD2` or `RData`/`RDS` via open, cross-language formats, with automatic optimal backend selection when `backend` and extension are omitted:
+
+```julia
+nested = Dict(
+    "metadata" => Dict("model" => "GLORYS", "version" => 2),
+    "tracks" => [[1.0, 2.5], [3.1, 4.2, 5.0]],
+    "grid" => rand(Float32, 10, 10)
+)
+
+# Optimal backend selected automatically (:zarr for TethysDataset/trees/N-D, :arrow for DataFrames)
+write_data("lakehouse/silver/nested", nested; overwrite = true)
+loaded = read_data("lakehouse/silver/nested")
+
+# Or explicit format via extension / backend
+write_data("lakehouse/silver/nested.arrow", nested; overwrite = true)
+loaded_arrow = read_data("lakehouse/silver/nested.arrow")
+```
 
 ### Medallion Lakehouse Hierarchy
 Data assets are organized across three analytical tiers:
@@ -136,24 +163,26 @@ Data assets are organized across three analytical tiers:
 - **Silver Tier (`lakehouse/silver/`)**: Standardized, validated, and quality-controlled datasets reprojected to standard CRS and cleaned of non-finite values.
 - **Gold Tier (`lakehouse/gold/`)**: Integrated model-ready data cubes, assimilated state spaces, and spatial graph discretization tables.
 
-### `GeoStorage` Analytical API
-Provides group-based variable reading and writing into lakehouse stores without loading full arrays into memory:
+### `TethysStorage` Analytical API
+Provides group-based variable and `TethysDataset` reading and writing into lakehouse stores (`:zarr`, `:ncdatasets`, `:nczarr`, `:geoparquet`, and `:arrow`), with capability introspection via `backend_capabilities(storage)`:
 
 ```julia
 # Open hierarchical lakehouse store
-gs = open_geostorage("lakehouse/gold/ocean_model.zarr"; backend = :zarr, create = true)
+gs = open_tethys_storage("lakehouse/gold/ocean_model.zarr"; backend = :zarr, create = true)
 
 # Create group for simulation step
 create_storage_group(gs, "step_001")
 
-# Write variable slice
+# Write variable slice or full TethysDataset / nested container (preserving dims, coords, CRS, attrs)
 write_storage_variable!(gs, "step_001", "salinity", rand(Float32, 50, 50, 20))
+# write_data(gs, "step_001", ds)
 
-# Introspect available groups and read back data
+# Introspect available groups and read back data or full TethysDataset / nested container
 groups = list_storage_groups(gs)
 sal = read_storage_variable(gs, "step_001", "salinity")
+ds = read_data(gs, "step_001")
 
-close_geostorage(gs)
+close_tethys_storage(gs)
 ```
 
 ---
@@ -207,9 +236,9 @@ Numerical hydrodynamic solvers and spatial assessment tools require accurate bou
 - **`point_in_polygon(x, y, poly_x, poly_y)`**: Exact Jordan curve theorem ray-casting algorithm to test containment in arbitrary complex non-convex coastal polygons.
 - **`is_marine_water(lon, lat; coastline)`**: Determines whether a geographic coordinate is located in open marine waters against high-resolution coastline polygons.
 - **`buffer_distance_to_degrees(dist_km, lat)`**: Converts planar buffer distances in kilometers to local angular degrees accounting for latitude convergence ($\Delta \lambda = \Delta x / (111.32 \cos\phi)$).
-- **`smooth_bathymetry(bathy, min_depth, max_depth)`**: Topographic relaxation and clamping. Constraining maximum water depth bounds the barotropic gravity wave speed:
+- **`smooth_bathymetry(field; passes = 4, alpha = 0.5, h_min = 0.0, h_max = 0.0)`**: Topographic relaxation and depth bounding. Constraining maximum water depth bounds the barotropic gravity wave speed:
 $$c_{\text{grav}} = \sqrt{g H_{\max}}$$
-Restricting $H_{\max} \le 1500\,\text{m}$ bounds $c_{\text{grav}} \le 121.3\,\text{m/s}$, ensuring numerical stability during split-explicit free-surface time subcycling.
+Restricting $H_{\max} \le 1500\,\text{m}$ bounds $c_{\text{grav}} \le 121.3\,\text{m/s}$, keeping split-explicit free-surface subcycling within its barotropic CFL bound.
 - **Hypertidal Dampening**: Masking shallow dynamic estuaries (such as the upper Bay of Fundy) prevents non-linear tidal resonance and vertical velocity spikes in regional shelf models.
 
 ---
@@ -222,6 +251,7 @@ The `Manifest` module enforces reproducible data acquisition with strict metadat
 - **Bathymetry**:
   - `ETOPO 2022`: 15 arc-second global relief model (`fetch_erddap_bathymetry`).
   - `CHS`: Canadian Hydrographic Service non-navigational digital elevation models.
+  - Unified loader: `load_bathymetry_grid(; lon_range, lat_range, source = nothing, varname = "elevation")` across `BATHYMETRY_SOURCES`.
 - **Ocean Hydrodynamics & Climatology**:
   - `GLORYS12V1`: Copernicus Marine $1/12^\circ$ daily reanalysis carrying 3D velocities, temperature, and salinity (`fetch_copernicus_physics_subset`).
   - `WOA23`: World Ocean Atlas 2023 decadal monthly hydrographic climatology (`fetch_woa23`, `load_woa23_interpolators`).
@@ -319,7 +349,7 @@ Recursively bisects regions along their principal axis of maximum variance:
 $$d^* = \arg\max_{d \in \{x, y\}} \operatorname{Var}(p_d \mid p \in R)$$
 The region is bisected along the median of dimension $d^*$:
 $$R_{\text{left}} = \{p \in R \mid p_{d^*} \le \text{median}(p_{d^*})\}, \quad R_{\text{right}} = \{p \in R \mid p_{d^*} > \text{median}(p_{d^*})\}$$
-This method is fast, robust to anisotropic coordinate scaling, and adapts to elongated spatial tracks or linear features (e.g., river networks, shelf breaks).
+This method is fast, insensitive to anisotropic coordinate scaling, and adapts to elongated spatial tracks or linear features (e.g., river networks, shelf breaks).
 
 #### Hierarchical Voronoi Tessellation (`:hvt`)
 Combines $k$-means spatial initialization with iterative Lloyd refinement and adaptive cell splitting. When a Voronoi cell contains more than `max_points` observations after centroid stabilization, the cell is split into two child seeds placed along its local dispersion axis:
@@ -426,8 +456,10 @@ Standardized spatial econometric weighting schemes via `spatial_weights_matrix(W
 | `length_scale` | `Real` | `nothing` | `:lattice` | Explicit square cell side length $L$. Direct control over raster cell resolution. |
 | `grid_resolution` | `Int` or `(Int, Int)` | `nothing` | `:lattice` | Explicit $(rows, cols)$ or $N \times N$ tiling for regular grids. |
 | `aspect_ratio` | `Real` | `1.0` | `:lattice` | Cell aspect ratio $L_y / L_x$. Accommodates non-square geographic bounding boxes without cell distortion. |
-| `input_polygons` | `Vector` | `nothing` | Custom | User-supplied custom geometries (e.g. Shapefile, GeoJSON). Bypasses automatic tessellation while constructing centroids, boundaries, and graph topology. |
+| `input_polygons` | `Vector` | `nothing` | Custom | User-supplied custom geometries (e.g. GeoJSON, or Shapefile via `load_shapefile_to_libgeos` after `using Shapefile` to activate `TethysShapefileExt`). Bypasses automatic tessellation while constructing centroids, boundaries, and graph topology. |
 | `geom_hull` | `LibGEOS.Geometry` | `nothing` | All | Custom boundary clipping polygon (e.g. administrative boundary, coastline). |
+
+- **`point_in_polygon(x, y, poly)` / `polygons_intersect(poly1, poly2)`**: Planar ray-casting containment for coordinate rings or ring collections, `LibGEOS.AbstractGeometry` containment, and LibGEOS polygon intersection predicates.
 
 #### Return Value Structure
 The output of `assign_spatial_units` is a unified `NamedTuple`:
@@ -452,7 +484,7 @@ The output of `assign_spatial_units` is a unified `NamedTuple`:
 
 #### Discretization Methods (`discretize_data`)
 The `discretize_data` function partitions continuous 1D variables (such as time $t$, covariates, or coordinates) into $K$ categorical intervals:
-- **`"quantile"`**: Bins defined by empirical quantiles $q_k = F_X^{-1}(k/K)$. Guarantees balanced observation counts per bin; robust against heavy-tailed data.
+- **`"quantile"`**: Bins defined by empirical quantiles $q_k = F_X^{-1}(k/K)$. Guarantees balanced observation counts per bin and is insensitive to heavy-tailed distributions.
 - **`"regular"`**: Equal-width bins $\Delta x = \frac{\max(X) - \min(X)}{K}$. Standard uniform time intervals (e.g., calendar years, fixed time steps).
 - **`"quantile_regular"`**: Equal-width bins between quantiles $[\alpha, 1-\alpha]$ (default: $[0.025, 0.975]$). Prevents extreme temporal outliers from over-extending outer bin widths.
 - **`"kmeans"`**: 1D $k$-means clustering minimizing within-bin variance $\sum_k \sum_{x \in B_k} (x - \mu_k)^2$. Natural clustering for irregularly sampled temporal data.
@@ -496,7 +528,7 @@ folds = spatial_block_cv(df.lon, df.lat; n_folds = 5, method = :kmeans)
 
 In multi-tiered workflows, data sources at different physical layers often possess disparate spatial densities and resolutions. For example, sediment grab stations may form an areal graph $G_{\text{src}} = (V_{\text{src}}, W_{\text{src}})$ with $N_{\text{src}} = 25$ units, whereas final population assessments require predictions on a fine-scale management mesh $G_{\text{dest}} = (V_{\text{dest}}, W_{\text{dest}})$ with $N_{\text{dest}} = 80$ units.
 
-`Tethys` provides linear transfer operators $P \in \mathbb{R}^{N_{\text{dest}} \times N_{\text{src}}}$ to map spatial fields seamlessly between irregular polygonal tessellations:
+`Tethys` provides linear transfer operators $P \in \mathbb{R}^{N_{\text{dest}} \times N_{\text{src}}}$ to map spatial fields between irregular polygonal tessellations:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
@@ -546,7 +578,8 @@ $$\mathbf{u}_{\text{dest}} = \mathbf{P} \mathbf{u}_{\text{src}}, \quad \boldsymb
 
 ### API Functions
 - **`load_dataset(uri; backend, cache_dir, bounds)`**: Opens a local dataset or acquires it through a registered source provider.
-- **`save_dataset(path, ds; backend, overwrite)`**: Persists a `GeoDataset` to the chosen storage backend.
+- **`save_dataset(path, ds; backend, overwrite)`**: Persists a `TethysDataset` to the chosen storage backend (`:zarr`, `:ncdatasets`, `:geoparquet`, `:arrow`).
+- **`write_data(uri_or_storage, [group,] data; backend, overwrite)` / `read_data(uri_or_storage, [group]; backend)`**: Persists and reconstructs `TethysDataset`, nested `Dict`, `NamedTuple`, `DataFrame`, N-D `Array`, and ragged `Vector{Vector{<:Real}}` structures, selecting the optimal backend automatically when omitted.
 - **`slice_dataset(ds; lon, lat, time, depth)`**: Extracts orthogonal hyperslabs bounded by coordinate intervals.
 - **`sample_dataset(ds, variables; lon, lat, time)`**: Samples values at point coordinates using bilinear spatial interpolation.
 - **`regrid_dataset(ds, target_grid)`**: Remaps fields onto target spatial coordinates using bilinear or conservative remapping.
@@ -568,7 +601,7 @@ obs = sample_dataset(shelf_subset, ["temperature", "salinity"]; lon = -62.5, lat
 
 ## Metadata Catalog and Run State Management
 
-### `GeoDataCatalog`
+### `TethysDataCatalog`
 Provides a queryable catalog registry for spatial assets:
 - `register_dataset!(catalog, entry)`: Registers a dataset with spatial bounds, timestamps, and schema definitions.
 - `find_datasets(catalog; name, bbox, time_range)`: Searches registered assets matching spatial and temporal criteria.
@@ -606,18 +639,20 @@ W_sparse = spatial_weights_matrix(mesh.centroids_lonlat; method = :knn, k = 6)
 tau_scale = scaling_factor_bym2(W_sparse)
 println("Computed BYM2 spectral scaling factor tau = $(round(tau_scale, digits=4))")
 
-# Package into GeoDataset
+# Package into TethysDataset
 d_units = Dimension(name = :unit, size = n_units, coords = 1:n_units, dim_type = DIM_SPATIAL)
 centroids_x = [pt[1] for pt in mesh.centroids_lonlat]
 centroids_y = [pt[2] for pt in mesh.centroids_lonlat]
 
-ds_mesh = GeoDataset(
-    Dict("centroid_x" => GeoArray(centroids_x; dims = [d_units]),
-         "centroid_y" => GeoArray(centroids_y; dims = [d_units])),
-    Dict(:unit => GeoArray(collect(1:n_units); dims = [d_units])),
-    Dict(:unit => d_units),
-    CoordinateSystem(crs = "EPSG:4326"),
-    Dict{String, Any}("tau" => tau_scale, "cell_size_km" => 30.0)
+ds_mesh = TethysDataset(;
+    variables = Dict(
+        "centroid_x" => TethysArray(centroids_x; dims = [d_units]),
+        "centroid_y" => TethysArray(centroids_y; dims = [d_units])
+    ),
+    coords = Dict(:unit => TethysArray(collect(1:n_units); dims = [d_units])),
+    dims = Dict(:unit => d_units),
+    crs = CoordinateSystem(crs = "EPSG:4326"),
+    attrs = Dict{String, Any}("tau" => tau_scale, "cell_size_km" => 30.0)
 )
 
 # Save processed mesh to lakehouse silver tier
@@ -692,6 +727,26 @@ m_interactive = leaflet_choropleth(au.polygons, [c[1] for c in au.centroids];
 )
 save_html(m_interactive, "shelf_interactive.html")
 ```
+
+---
+
+## Configuration, CLI, and Walkthrough Notes
+
+### Strict Typed Configuration (`Tethys.Config`)
+`Tethys.Config` provides strict TOML parsing and validation helpers shared across downstream packages:
+- `parse_file(path)`: Parses a TOML configuration file.
+- `require_section(cfg, key)` / `require_key(section, key)`: Enforce required configuration sections and keys with explicit errors.
+- `load_float`, `load_int`, `load_bool`, `load_reals`, `load_ints`: Typed extraction helpers with domain validators (`positive`, `non_negative`, `unit_range_ok`).
+
+### Command-Line Parsing (`Tethys.CLI`)
+- `parse_cli_args(args; allowed_flags = nothing)`: Parses `--key=value`, `--flag`, and positional actions into a normalized dictionary while rejecting unknown flags when `allowed_flags` is provided.
+- `print_cli_help(...)`: Renders standardized CLI usage summaries.
+
+### Call-Time Biodata Directory Accessors
+- `raw_data_dir()`, `ingested_data_dir()`, and `discretized_data_dir()` resolve biodata lakehouse paths dynamically at call time rather than caching module-load-time constants.
+
+### User Walkthrough
+- See [TethysNotes.md](TethysNotes.md) for an interactive-style Markdown walkthrough of core `Tethys` workflows, spatial partitioning, and nested container persistence.
 
 ---
 

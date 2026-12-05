@@ -9,8 +9,6 @@ network operations and dataset ingestion.
 Boundary geometries are supplied explicitly by callers or loaded from specified files.
 """
 
-import ArchGDAL
-
 export point_in_polygon, is_point_on_land, is_marine_water,
     load_coastline_polygons, DEFAULT_COASTLINE_PATH
 
@@ -48,7 +46,7 @@ end
 Determine whether planar coordinate point \$(x, y)\$ lies within the interior of the
 polygon defined by coordinate boundary vectors `(poly_lons, poly_lats)`.
 
-The boundary vertices are evaluated using `ArchGDAL.contains` on an OGR Polygon.
+The boundary vertices are evaluated using a planar ray-casting point-in-polygon test.
 If the initial and terminal vertices do not coincide, the linear ring is closed
 automatically prior to evaluation.
 
@@ -59,7 +57,7 @@ automatically prior to evaluation.
 - `poly_lats::AbstractVector`: Y-coordinates of the polygon boundary vertices.
 
 # Returns
-- `Bool`: `true` if the point is strictly inside the polygon interior; `false` otherwise.
+- `Bool`: `true` if the point is inside the polygon; `false` otherwise.
 """
 function point_in_polygon(
     x::Real,
@@ -70,16 +68,65 @@ function point_in_polygon(
     n = min(length(poly_lons), length(poly_lats))
     n < 3 && return false
 
-    vx = Float64.(poly_lons[1:n])
-    vy = Float64.(poly_lats[1:n])
-    if vx[begin] != vx[end] || vy[begin] != vy[end]
-        push!(vx, vx[begin])
-        push!(vy, vy[begin])
+    px = Float64(x)
+    py = Float64(y)
+    inside = false
+    j = n
+    @inbounds for i in 1:n
+        xi = Float64(poly_lons[i])
+        yi = Float64(poly_lats[i])
+        xj = Float64(poly_lons[j])
+        yj = Float64(poly_lats[j])
+        if ((yi > py) != (yj > py)) &&
+           (px < (xj - xi) * (py - yi) / (yj - yi) + xi)
+            inside = !inside
+        end
+        j = i
     end
+    return inside
+end
 
-    poly = ArchGDAL.createpolygon(vx, vy)
-    pt = ArchGDAL.createpoint(Float64(x), Float64(y))
-    return ArchGDAL.contains(poly, pt)
+"""
+    point_in_polygon(x::Real, y::Real, poly::AbstractVector) -> Bool
+
+Determine whether planar coordinate point `(x, y)` lies inside `poly`, where `poly` is
+either a polygon ring of `(x, y)` coordinate pairs or a collection of polygon rings.
+"""
+function point_in_polygon(x::Real, y::Real, poly::AbstractVector)::Bool
+    isempty(poly) && return false
+    if first(poly) isa AbstractVector && !isempty(first(poly)) &&
+       (first(first(poly)) isa Tuple || first(first(poly)) isa AbstractVector)
+        return any(sub -> point_in_polygon(x, y, sub), poly)
+    end
+    n = length(poly)
+    n < 3 && return false
+    px = Float64(x)
+    py = Float64(y)
+    inside = false
+    j = n
+    @inbounds for i in 1:n
+        pt_i = poly[i]
+        pt_j = poly[j]
+        xi = Float64(pt_i[1])
+        yi = Float64(pt_i[2])
+        xj = Float64(pt_j[1])
+        yj = Float64(pt_j[2])
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi)
+            inside = !inside
+        end
+        j = i
+    end
+    return inside
+end
+
+"""
+    point_in_polygon(x::Real, y::Real, geom::LibGEOS.AbstractGeometry) -> Bool
+
+Evaluate geometric inclusion of planar coordinates `(x, y)` within a LibGEOS geometry.
+"""
+function point_in_polygon(x::Real, y::Real, geom::LibGEOS.AbstractGeometry)::Bool
+    pt = LibGEOS.Point(Float64(x), Float64(y))
+    return LibGEOS.contains(geom, pt)
 end
 
 """
@@ -177,13 +224,14 @@ function is_point_on_land(
 
     isempty(polys) && return false
 
-    # Boundary rings require topological closure for spatial containment tests.
-    any(p -> p.lons[begin] != p.lons[end] || p.lats[begin] != p.lats[end], polys) && return false
-
     x = Float64(lon)
     y = Float64(lat)
 
     for poly in polys
+        length(poly.lons) >= 3 || continue
+        # Evaluate only topologically closed rings; an unclosed shoreline arc must not
+        # disable containment checks for closed island polygons in the same collection.
+        (poly.lons[begin] == poly.lons[end] && poly.lats[begin] == poly.lats[end]) || continue
         min_x, max_x = extrema(poly.lons)
         min_y, max_y = extrema(poly.lats)
         if x >= min_x && x <= max_x && y >= min_y && y <= max_y
@@ -200,7 +248,7 @@ end
     is_marine_water(
         lon::Real,
         lat::Real;
-        bathymetry::Union{Function, GeoDataset, AbstractString, Nothing} = nothing,
+        bathymetry::Union{Function, TethysDataset, AbstractString, Nothing} = nothing,
         coastlines::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing,
         coastline::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing,
         min_seabed_depth::Real = 0.0
@@ -224,7 +272,7 @@ interpolator is supplied, water column depth must also satisfy \$z_{\\text{bed}}
 function is_marine_water(
     lon::Real,
     lat::Real;
-    bathymetry::Union{Function, GeoDataset, AbstractString, Nothing} = nothing,
+    bathymetry::Union{Function, TethysDataset, AbstractString, Nothing} = nothing,
     coastlines::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing,
     coastline::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing,
     min_seabed_depth::Real = 0.0,
@@ -236,7 +284,7 @@ function is_marine_water(
 
     isnothing(bathymetry) && return true
 
-    bathy_fn = bathymetry isa GeoDataset ? get_bathymetry_interpolator(bathymetry) :
+    bathy_fn = bathymetry isa TethysDataset ? get_bathymetry_interpolator(bathymetry) :
                bathymetry isa AbstractString ?
                    get_bathymetry_interpolator(load_dataset(bathymetry)) : bathymetry
 

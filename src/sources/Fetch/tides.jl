@@ -11,7 +11,7 @@ const TPXO9_VELOCITY_MEMBER = "TPXO9_datafiles/u_tpxo9.v1.nc"
         lat_range = nothing,
         force::Bool = false,
         verbose::Bool = true
-    ) -> GeoDataset
+    ) -> TethysDataset
 
 Fetch the global TPXO9-Atlas velocity harmonics from the open Zenodo archive, returning the
 loaded dataset.
@@ -102,7 +102,7 @@ function fetch_tpxo9_velocity(;
 end
 
 """
-    _validate_tpxo9_velocity(path; lon_range, lat_range) -> GeoDataset
+    _validate_tpxo9_velocity(path; lon_range, lat_range) -> TethysDataset
 
 Check the extracted file is the global velocity product and spans the requested domain.
 

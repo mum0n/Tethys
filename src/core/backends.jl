@@ -5,51 +5,52 @@ Unified storage backend interface for Tethys.
 """
 module Backends
 
-using ..Types: GeoDataset, GeoBackend, BackendCapabilities, Dimension
+using ..Types: TethysDataset, TethysBackend, BackendCapabilities, Dimension
 
-export GeoBackendInterface,
-       backend_open, backend_close, backend_create, backend_write, backend_capabilities
+export backend_open, backend_close, backend_create, backend_write, backend_capabilities
 
 """
-    backend_open(backend::GeoBackend, uri::AbstractString; kwargs...) -> GeoDataset
+    backend_open(backend::TethysBackend, uri::AbstractString; kwargs...) -> TethysDataset
 
-Open a persistent storage target and return an initialized `GeoDataset`.
+Open a persistent storage target and return an initialized `TethysDataset`.
 """
 function backend_open end
 
 """
-    backend_create(backend::GeoBackend, uri::AbstractString, dims::Dict{Symbol, Dimension}; kwargs...)
+    backend_create(backend::TethysBackend, uri::AbstractString, dims::Dict{Symbol, Dimension}; kwargs...)
 
 Create an empty persistent storage destination for `dims`.
 """
 function backend_create end
 
 """
-    backend_write(backend::GeoBackend, uri::AbstractString, dataset::GeoDataset; kwargs...)
+    backend_write(backend::TethysBackend, uri::AbstractString, dataset::TethysDataset; kwargs...)
 
 Persist `dataset` into `uri` using `backend`.
 """
 function backend_write end
 
 """
-    backend_close(backend::GeoBackend, ds::GeoDataset; kwargs...)
+    backend_close(backend::TethysBackend, ds::TethysDataset; kwargs...)
 
 Flush and release file handles associated with `ds`.
 """
 function backend_close end
 
 """
-    backend_capabilities(backend::GeoBackend) -> BackendCapabilities
+    backend_capabilities(backend::TethysBackend) -> BackendCapabilities
 
 Report supported features for `backend`.
 """
-backend_capabilities(::GeoBackend) = BackendCapabilities(read = true, write = true)
+backend_capabilities(::TethysBackend) = BackendCapabilities(read = true, write = true)
 
 const SUPPORTED_URI_SCHEMES = (
     "zarr://",
     "nczarr://",
     "netcdf://",
     "geoparquet://",
+    "arrow://",
+    "feather://",
     "file://"
 )
 

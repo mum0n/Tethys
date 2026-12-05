@@ -4,7 +4,7 @@
 Continuous spatial interpolation, morphological smoothing, and marine grid cell
 extraction routines for bathymetric datasets.
 
-All calculations operate directly on in-memory array structures and `GeoDataset` containers.
+All calculations operate directly on in-memory array structures and `TethysDataset` containers.
 """
 
 using Interpolations
@@ -59,42 +59,56 @@ function smooth_bathymetry(
     n_lon, n_lat = size(smoothed)
     (n_lon < 3 || n_lat < 3) && return smoothed
 
+    is_land = smoothed .>= 0.0
+
     for pass in 1:passes
         next = copy(smoothed)
         for j in 2:(n_lat - 1), i in 2:(n_lon - 1)
-            block = smoothed[(i - 1):(i + 1), (j - 1):(j + 1)]
-            mean = (4.0 * smoothed[i, j] + sum(block) - smoothed[i, j]) / 12.0
-            next[i, j] = (1.0 - alpha) * smoothed[i, j] + alpha * mean
+            is_land[i, j] && continue
+            w_sum = 4.0 * smoothed[i, j]
+            w_tot = 4.0
+            for jj in (j - 1):(j + 1), ii in (i - 1):(i + 1)
+                (ii == i && jj == j) && continue
+                if !is_land[ii, jj]
+                    w_sum += smoothed[ii, jj]
+                    w_tot += 1.0
+                end
+            end
+            wet_mean = w_sum / w_tot
+            next[i, j] = (1.0 - alpha) * smoothed[i, j] + alpha * wet_mean
         end
         smoothed = next
     end
 
     if h_min > 0.0
-        smoothed = ifelse.(smoothed .< 0, min.(smoothed, -Float64(h_min)), 0.0)
+        smoothed = ifelse.((.!is_land) .& (smoothed .< 0.0), min.(smoothed, -Float64(h_min)),
+                          ifelse.(is_land, 0.0, smoothed))
+    else
+        smoothed = ifelse.(is_land, 0.0, smoothed)
     end
     if h_max > 0.0
-        smoothed = ifelse.(smoothed .< -Float64(h_max), -Float64(h_max), smoothed)
+        smoothed = ifelse.((.!is_land) .& (smoothed .< -Float64(h_max)), -Float64(h_max), smoothed)
     end
     return smoothed
 end
 
 """
     get_bathymetry_interpolator(
-        ds::GeoDataset;
+        ds::TethysDataset;
         varname::AbstractString = "elevation"
     ) -> Function
 
-Construct a continuous bivariate interpolator `(lon, lat) -> elevation` from a `GeoDataset`.
+Construct a continuous bivariate interpolator `(lon, lat) -> elevation` from a `TethysDataset`.
 Domain extrapolation outside source coordinate bounds applies nearest-boundary flat values.
 
 # Arguments
-- `ds::GeoDataset`: Bathymetric elevation dataset.
+- `ds::TethysDataset`: Bathymetric elevation dataset.
 - `varname::AbstractString`: Name of the elevation variable.
 
 # Returns
 - `Function`: Anonymous mapping `(lon::Real, lat::Real) -> Float64`.
 """
-function get_bathymetry_interpolator(ds::GeoDataset; varname::AbstractString = "elevation")
+function get_bathymetry_interpolator(ds::TethysDataset; varname::AbstractString = "elevation")
     elev_var = haskey(ds.variables, varname) ? varname :
                first(variables_like(ds, ["elevation", "altitude", "z", "topo", "bedrock_altitude"]))
 
@@ -151,7 +165,7 @@ end
 
 """
     extract_marine_cells(
-        ds::GeoDataset;
+        ds::TethysDataset;
         elevation_var::AbstractString = "elevation",
         min_seabed_depth::Real = 0.0,
         coastlines::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing
@@ -168,7 +182,7 @@ Submerged cells are filtered by:
 2. Terrestrial polygon exclusion: cells intersecting closed coastline polygons are masked.
 
 # Arguments
-- `ds::GeoDataset`: Bathymetry dataset.
+- `ds::TethysDataset`: Bathymetry dataset.
 - `elevation_var::AbstractString`: Name of the elevation variable.
 - `min_seabed_depth::Real`: Minimum water column depth in metres.
 - `coastlines`: Optional collection of closed polygon boundary rings.
@@ -177,7 +191,7 @@ Submerged cells are filtered by:
 - `NamedTuple`: Fields `(:mask, :indices, :elevation, :lons, :lats)`.
 """
 function extract_marine_cells(
-    ds::GeoDataset;
+    ds::TethysDataset;
     elevation_var::AbstractString = "elevation",
     min_seabed_depth::Real = 0.0,
     coastlines::Union{Nothing, AbstractVector{<:NamedTuple}} = nothing
@@ -268,7 +282,7 @@ end
 """
     sample_marine_cells(
         n_samples::Int;
-        bathymetry_ds::GeoDataset,
+        bathymetry_ds::TethysDataset,
         elevation_var::AbstractString = "elevation",
         min_seabed_depth::Real = 0.0,
         jitter_scale::Real = 0.5,
@@ -284,7 +298,7 @@ weights. Intra-cell coordinates are perturbed within \$\\pm 0.5 \\times \\text{j
 
 # Arguments
 - `n_samples::Int`: Number of spatial coordinates to sample.
-- `bathymetry_ds::GeoDataset`: Bathymetry elevation dataset.
+- `bathymetry_ds::TethysDataset`: Bathymetry elevation dataset.
 - `elevation_var::AbstractString`: Name of the elevation variable.
 - `min_seabed_depth::Real`: Minimum depth threshold in metres.
 - `jitter_scale::Real`: Perturbation scale factor in \$[0, 1]\$.
@@ -296,7 +310,7 @@ weights. Intra-cell coordinates are perturbed within \$\\pm 0.5 \\times \\text{j
 """
 function sample_marine_cells(
     n_samples::Int;
-    bathymetry_ds::GeoDataset,
+    bathymetry_ds::TethysDataset,
     elevation_var::AbstractString = "elevation",
     min_seabed_depth::Real = 0.0,
     jitter_scale::Real = 0.5,

@@ -1,7 +1,7 @@
 """
 Generic coordinate system utilities for Tethys.
 
-Cartesian by default. Geographic specialization in GeoDataGeoCoordinates.
+Cartesian by default. Geographic specialization lives in `Tethys` coordinate types.
 """
 module Coordinates
 
@@ -52,6 +52,25 @@ end
 
 const AXIS_FIELDS = _axis_fields()
 
+"""
+    AXIS_ALIASES
+
+Alias mapping from canonical axis name to accepted spellings (alias of `AXIS_FIELDS`).
+"""
+const AXIS_ALIASES = AXIS_FIELDS
+
+"""
+    AXIS_UNITS
+
+Expected units per canonical axis, used by `require_coord` to detect silent mismatches.
+"""
+const AXIS_UNITS = Dict{Symbol, String}(
+    :lon => "degrees_east",
+    :lat => "degrees_north",
+    :depth => "m",
+    :time => "seconds since 1970-01-01T00:00:00Z",
+)
+
 function standardize_dimension_name(name::Symbol; mapping::Dict{Symbol,Symbol}=Dict{Symbol,Symbol}())
     if !isempty(mapping) && haskey(mapping, name)
         return mapping[name]
@@ -60,7 +79,7 @@ function standardize_dimension_name(name::Symbol; mapping::Dict{Symbol,Symbol}=D
 end
 
 """
-    axis(ds::GeoDataset, name::Symbol) -> (Vector{Float64}, Dimension)
+    axis(ds::TethysDataset, name::Symbol) -> (Vector{Float64}, Dimension)
 
 The coordinate values of axis `name` and its dimension record.
 
@@ -69,7 +88,7 @@ find the longitude axis, and whatever is returned is in the dataset's own units:
 conversion is applied here. Raises when the dataset has no such axis -- an absent axis is
 a fact about the dataset, not something to invent.
 """
-function axis(ds::GeoDataset, name::Symbol)
+function axis(ds::TethysDataset, name::Symbol)
     canonical = standardize_dimension_name(name)
     coord_keys = filter(k -> standardize_dimension_name(k) == canonical, collect(keys(ds.coords)))
     dim_keys = filter(k -> standardize_dimension_name(k) == canonical, collect(keys(ds.dims)))
@@ -136,6 +155,36 @@ function normalize_depth(depth::AbstractVector)
     else
         return -dep, true
     end
+end
+
+"""
+    require_coord(ds::TethysDataset, name::Symbol; units = nothing) -> Vector{Float64}
+
+Coordinate values of `name`, erroring if the stored units disagree with what the caller
+expects.
+"""
+function require_coord(ds::TethysDataset, name::Symbol; units = nothing)
+    values, d = axis(ds, name)
+    if units !== nothing
+        d.units !== nothing && !occursin(lowercase(string(units)), lowercase(string(d.units))) &&
+            error("Axis :$name is stored in $(d.units), expected units containing " *
+                  "$(units). Convert before use.")
+    end
+    return values
+end
+
+"""
+    to_positive_down(z::AbstractVector) -> (Vector{Float64}, Bool)
+
+Convention-normalise a vertical axis to positive-down (metres below the surface).
+Returns the values and whether a sign flip was applied.
+"""
+function to_positive_down(z::AbstractVector)
+    v = Float64.(z)
+    isempty(v) && return v, false
+    upward = all(v .<= 0.0) && minimum(abs, v) > 0.0
+    upward && return abs.(v), true
+    return v, false
 end
 
 # ============================================================
@@ -239,11 +288,11 @@ function grid_spacing(coords::AbstractVector)
 end
 
 """
-    bounding_box(ds::GeoDataset) -> NamedTuple
+    bounding_box(ds::TethysDataset) -> NamedTuple
 
 Compute the bounding box of a dataset (all dimensions).
 """
-function bounding_box(ds::GeoDataset)
+function bounding_box(ds::TethysDataset)
     bb = NamedTuple()
     for (dim, d) in ds.dims
         if haskey(ds.coords, dim)
@@ -311,11 +360,15 @@ export standardize_dimension_name,
     datetime_to_time,
     DEFAULT_DIMENSION_MAPPINGS,
     AXIS_FIELDS,
+    AXIS_ALIASES,
+    AXIS_UNITS,
+    require_coord,
+    to_positive_down,
     variables_like,
     is_cached
 
 """
-    variables_like(ds::GeoDataset, keywords::Vector{String}) -> (String, GeoArray)
+    variables_like(ds::TethysDataset, keywords::Vector{String}) -> (String, TethysArray)
 
 The first variable whose name matches one of `keywords` (case-insensitive substring).
 
@@ -323,7 +376,7 @@ Providers name the same field differently - `elevation`, `altitude`, `z`, `topo`
 `bedrock_altitude` - and guessing one name per dataset is why a reader works for one
 file and fails for the next. Order matters: the first match wins.
 """
-function variables_like(ds::GeoDataset, keywords::Vector{String})
+function variables_like(ds::TethysDataset, keywords::Vector{String})
     for keyword in keywords
         needle = lowercase(keyword)
         for (name, _) in ds.variables

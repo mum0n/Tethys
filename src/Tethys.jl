@@ -29,38 +29,31 @@ using CodecZlib
 using Dates
 using LinearAlgebra
 using Random
-using Serialization
 using SHA
 using SparseArrays
 using Statistics
 using TOML
-using TranscodingStreams
 using UUIDs
 
 # External geospatial and scientific dependencies
-using ArchGDAL
+using Arrow
 using CFTime
 using Clustering
 using CoordRefSystems
 using DataFrames
 using Downloads
-using GeoFormatTypes
 using GeoInterface
-using GeoJSON
 using GeoParquet
 using HTTP
 using Interpolations
 import Interpolations: interpolate, extrapolate, Gridded, Linear, Flat
-using JLD2
-using JSON3
+using JSON
 using LibGEOS
 using NCDatasets
 using NearestNeighbors
-using Shapefile
 using StaticArrays
 using StatsBase
 using Unitful
-using WellKnownGeometry
 using Zarr
 using ZipFile
 
@@ -105,9 +98,10 @@ include("storage/common.jl")
 include("storage/zarr_backend.jl")
 include("storage/ncdatasets_backend.jl")
 include("storage/geoparquet_backend.jl")
+include("storage/arrow_backend.jl")
 
 # Backend capability fallback
-backend_capabilities(::GeoBackend) = BackendCapabilities(read = true, write = true)
+
 
 # ==============================================================================
 # High-Level Functional API
@@ -124,13 +118,14 @@ include("api/index.jl")
 include("api/regrid.jl")
 include("api/aggregate.jl")
 include("api/storage.jl")
+include("api/nested.jl")
 include("api/run_state.jl")
 
 # ==============================================================================
 # Acquisition Drivers, Provenance, and Catalogues
 # ==============================================================================
 
-include("sources/Access/Axis.jl")
+# include("sources/Access/Axis.jl") -- consolidated into core/coordinates.jl
 include("sources/Fetch/Download.jl")
 include("sources/storage.jl")
 include("sources/coastline.jl")
@@ -169,9 +164,10 @@ include("partitioning/partitioning.jl")
 
 function _register_default_backends()
     register_backend(:zarr, ZarrBackend())
-    register_backend(:nczarr, NCDatasetsBackend(; format = "nczarr"))
+    register_backend(:nczarr, ZarrBackend())
     register_backend(:ncdatasets, NCDatasetsBackend())
     register_backend(:geoparquet, GeoParquetBackend())
+    register_backend(:arrow, ArrowBackend())
 end
 
 function __init__()
@@ -231,8 +227,8 @@ function __init__()
         lon_range = bounds !== nothing ? bounds[1] : (-71.0, -53.0)
         lat_range = bounds !== nothing ? bounds[2] : (40.0, 48.5)
         out_path = cache_dir !== nothing ?
-            joinpath(cache_dir, "coastline.dat") :
-            joinpath("inputs", "coastline.dat")
+            joinpath(cache_dir, "coastline.parquet") :
+            joinpath("inputs", "coastline.parquet")
         fetch_natural_earth_coastline(;
             lon_range = lon_range,
             lat_range = lat_range,
@@ -246,7 +242,7 @@ end
 export
     # Core types
     DimensionType, DIM_SPATIAL, DIM_TEMPORAL, DIM_PARAMETRIC, DIM_GENERIC,
-    Dimension, CoordinateSystem, GeoArray, GeoDataset, GeoBackend, BackendCapabilities,
+    Dimension, CoordinateSystem, TethysArray, TethysDataset, TethysBackend, BackendCapabilities,
     is_cartesian,
 
     # Configuration & CLI
@@ -284,30 +280,31 @@ export
     create_zarr_template,
 
     # Backend management
-    register_backend, get_backend, list_backends, infer_backend, strip_scheme,
+    register_backend, get_backend, list_backends, infer_backend, strip_scheme, ArrowBackend,
     register_source_provider!, unregister_source_provider!, list_source_providers,
+    write_data, read_data,
 
     # Hierarchical analytical storage & Lakehouse
-    GeoStorage, open_geostorage, close_geostorage, create_storage_group, has_storage_group,
+    TethysStorage, open_tethys_storage, close_tethys_storage, create_storage_group, has_storage_group,
     write_storage_variable!, read_storage_variable, list_storage_variables, list_storage_groups,
     lakehouse_dir, project_lakehouse_path,
     storage_config, store_root, store_path, storage_file_path,
 
     # Catalogs & provenance
-    GeoDataCatalog, DatasetEntry, load_catalog!, save_catalog, register_dataset!,
+    TethysDataCatalog, DatasetEntry, load_catalog!, save_catalog, register_dataset!,
     publish_dataset!, fetch_catalog_dataset, dataset_location, unregister_dataset!, update_dataset!, find_datasets, get_dataset,
     DATA_SOURCES, DataSource, data_source, describe_data_sources, fetch_input,
     data_provenance, available_data, data_summary, buildable_sources,
 
     # Oceanographic and atmospheric data products
     load_bathymetry, save_bathymetry,
-    bathymetry, bathymetry_dataset, bathymetry_field, bathymetry_arrays,
-    regrid_bathymetry_from_etopo, etopo_bathymetry_field, preferred_bathymetry_source,
+    bathymetry, bathymetry_dataset, bathymetry_field, bathymetry_arrays, load_bathymetry_grid, BATHYMETRY_SOURCES,
+    preferred_bathymetry_source,
     SCOTIAN_SHELF_COASTLINE, load_coastline, load_wind_stress, build_bulk_surface_flux,
     wind_speed_to_kinematic_stress, wind_speed_from_stress,
     load_woa23_interpolators, fetch_woa23,
     fetch_boundary_hydrography, build_boundary_tracer_interpolators, build_boundary_velocity_interpolators,
-    extract_grid_coordinates, slice_bathymetry, slice_wind,
+    extract_grid_coordinates,
     RegionalCubeConfig, load_cube_config, standard_ocean_depths, assimilate_regional_cube,
 
     # Spatial partitioning and graph topology
@@ -318,9 +315,9 @@ export
     lonlat_to_xy_km, xy_km_to_lonlat,
     spatial_weights_matrix, spatial_knn_graph, spatial_radius_graph, scaling_factor_bym2,
     compute_network_transfer_matrix,
-    build_monthly_hsi_matrix, load_hsi_jld2, reshard_hsi_field,
     poly_xy, centroids_xy, extract_polygons, extract_centroids,
     build_spatial_domain_grid, reconstruct_spatial_surface, extract_graph_edges_and_degrees,
+    polygons_intersect,
 
     # Run state tracking and purging
     RunStateTarget, run_state_targets, confirm_run_state_purge, apply_run_state_purge, purge_run_state

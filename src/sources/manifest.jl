@@ -9,11 +9,10 @@ any project. TethysFlow- and TethysDrift-specific data sources are also defined 
 module Manifest
 
 using Downloads
-using TranscodingStreams
 using CodecZlib
 using SHA
 using Dates
-using JSON3
+using JSON
 using Base64
 using HTTP
 using Interpolations
@@ -539,56 +538,13 @@ function _fetch_input_by_url(d::DataSource, target::AbstractString)
         "$(repr(d.primary))). Obtain it manually and place it at $(target). " *
         "Alternatives:\n  " * join(d.alternatives, "\n  "))
 
-    mkpath(dirname(target))
-    tmp = target * ".part"
     try
-        Downloads.download(d.primary, tmp;
-                           progress = _download_progress_callback(string(d.key)))
+        return parentmodule(@__MODULE__).download_to_path(d.primary, target; verbose = true)
     catch err
-        rm(tmp; force = true)
         error("Could not download $(d.key):\n  $(d.primary)\n$(sprint(showerror, err))\n" *
               "Alternatives, and their access requirements:\n  " *
               join(d.alternatives, "\n  ") *
               "\nPlace the file at $(target) and re-run if none of these is reachable.")
-    end
-    mv(tmp, target; force = true)
-    return target
-end
-
-"""
-    _download_progress_callback(label::AbstractString) -> Function
-
-Construct a progress callback for `Downloads.download` that reports transfer
-progress and rate periodically without flooding the output stream.
-"""
-function _download_progress_callback(label::AbstractString)
-    last_time = Ref(time())
-    last_print = Ref(0.0)
-    last_bytes = Ref(0)
-    finished = Ref(false)
-    return function (total::Integer, now::Integer)
-        curr_time = time()
-        if (curr_time - last_print[]) >= 2.0 || (total > 0 && now >= total)
-            dt = curr_time - last_time[]
-            rate_mb = dt > 0.1 ? ((now - last_bytes[]) / (1024 * 1024)) / dt : 0.0
-            now_mb = round(now / (1024 * 1024); digits = 1)
-            if total > 0
-                tot_mb = round(total / (1024 * 1024); digits = 1)
-                pct = round(100.0 * now / total; digits = 1)
-                print("\r  [$(label)] $(now_mb) / $(tot_mb) MB ($(pct)%) " *
-                      "[$(round(rate_mb; digits = 2)) MB/s]    ")
-            else
-                print("\r  [$(label)] $(now_mb) MB [$(round(rate_mb; digits = 2)) MB/s]    ")
-            end
-            flush(stdout)
-            last_print[] = curr_time
-            last_time[] = curr_time
-            last_bytes[] = now
-            if total > 0 && now >= total && !finished[]
-                finished[] = true
-                println()
-            end
-        end
     end
 end
 
@@ -694,7 +650,7 @@ function data_provenance(
 
     path = joinpath(output_dir, "data_provenance.json")
     open(path, "w") do io
-        JSON3.write(io, record)
+        JSON.json(io, record)
     end
     return path
 end

@@ -681,13 +681,19 @@ function get_user_centroids(input_polygons)
 end
 
 
+function _load_shapefile_table end
+
 """
     load_shapefile_to_libgeos(filepath::String)
 
 Loads a shapefile (.shp) and converts its geometries into `LibGEOS` objects.
+Requires `Shapefile.jl` to be loaded (`using Shapefile`) via `TethysShapefileExt`.
 """
 function load_shapefile_to_libgeos(filepath::String)
-    table = Shapefile.Table(filepath)
+    if isempty(methods(_load_shapefile_table))
+        error("load_shapefile_to_libgeos requires Shapefile.jl to be loaded (`using Shapefile`).")
+    end
+    table = _load_shapefile_table(filepath)
     geoms = [LibGEOS.read_geom(row.geometry) for row in table]
     return geoms, table
 end
@@ -772,7 +778,8 @@ function compute_network_transfer_matrix(
                         lg_p = LibGEOS.buffer(lg_p, 0.0)
                     end
                     return lg_p
-                catch
+                catch err
+                    @warn "Failed to convert ring to valid LibGEOS polygon" exception = err
                     return nothing
                 end
             end
@@ -846,8 +853,8 @@ function compute_network_transfer_matrix(
             if all_valid && all(sum(P, dims=2) .> 0.99)
                 return P
             end
-        catch
-            # Fall back to centroid IDW
+        catch err
+            @warn "Area-weighted transfer failed; falling back to centroid IDW" exception = err
         end
     end
 

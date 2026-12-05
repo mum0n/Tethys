@@ -11,7 +11,6 @@ module Copernicus
 using Downloads
 using NCDatasets
 using Base64
-using JSON3
 
     export copernicusmarine_executable,
            copernicusmarine_command,
@@ -56,7 +55,7 @@ end
 Resolve the Python interpreter used to run the Copernicus helper scripts and CLI.
 """
 function project_python()::String
-    for var in ("TethysFlow_PYTHON", "GEOLARVALTRACKING_PYTHON", "Tethys_PYTHON", "PYTHON_EXECUTABLE")
+    for var in ("TethysFlow_PYTHON", "TethysDrift_PYTHON", "Tethys_PYTHON", "PYTHON_EXECUTABLE")
         override = get(ENV, var, "")
         isempty(strip(override)) || return normpath(override)
     end
@@ -390,6 +389,7 @@ function fetch_copernicus_surface_winds(;
     hour_str = string(split(time_part, ':')[1], ":00")
 
     cds_script_path = replace(output_path, ".nc" => "_cds_request.py")
+    py_target = replace(abspath(output_path), "\\" => "/")
     
     open(cds_script_path, "w") do io
         write(io, 
@@ -410,7 +410,7 @@ request_new = {
     'download_format': 'unarchived',
     'area': [$max_lat, $min_lon, $min_lat, $max_lon],
 }
-target = '$output_path'
+target = '$py_target'
 
 try:
     c.retrieve('reanalysis-era5-single-levels', request_new, target)

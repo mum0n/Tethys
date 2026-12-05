@@ -77,12 +77,9 @@ function _merge_undersized_polygons!(
                     deleteat!(final_centroids, under_idx)
                     modified = true
                 end
-            catch
-                # Fallback if union fails
-                deleteat!(lg_polys, under_idx)
-                deleteat!(polys_coords, under_idx)
-                deleteat!(final_centroids, under_idx)
-                modified = true
+            catch err
+                error("Failed to merge undersized polygon $under_idx into neighbor $best_neighbor: ",
+                      sprint(showerror, err))
             end
         end
     end
@@ -154,7 +151,8 @@ function _adjust_to_exact_units!(
                 deleteat!(polys_coords, smallest_idx)
                 deleteat!(final_centroids, smallest_idx)
             end
-        catch
+        catch err
+            @warn "Failed to merge undersized polygon; dropping cell" cell = smallest_idx exception = err
             deleteat!(lg_polys, smallest_idx)
             deleteat!(polys_coords, smallest_idx)
             deleteat!(final_centroids, smallest_idx)
@@ -220,7 +218,8 @@ function _adjust_to_exact_units!(
             else
                 break # Cannot split further cleanly
             end
-        catch
+        catch err
+            @warn "Failed to bisect oversized polygon; stopping subdivision" cell = largest_idx exception = err
             break
         end
     end

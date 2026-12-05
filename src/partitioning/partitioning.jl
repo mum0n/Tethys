@@ -13,18 +13,16 @@ using
     Dates,
     DelaunayTriangulation,
     Graphs,
-    JLD2,
     LibGEOS,
     LinearAlgebra,
     NearestNeighbors,
-    Shapefile,
     SparseArrays,
     StaticArrays,
     Statistics,
     StatsBase,
     Unitful
 
-const _HAS_COORDSYS = true
+using ..CRS: resolve_crs
 
 include("columns.jl")
 include("geometry.jl")
@@ -33,7 +31,6 @@ include("spatial_units.jl")
 include("spatial_graphs.jl")
 include("temporal.jl")
 include("hexmesh.jl")
-include("hsi.jl")
 
 export
     STANDARD_SPATIAL_COORDINATE_PAIRS,
@@ -54,15 +51,13 @@ export
     spatial_radius_graph,
     scaling_factor_bym2,
     compute_network_transfer_matrix,
-    build_monthly_hsi_matrix,
-    load_hsi_jld2,
-    reshard_hsi_field,
     poly_xy,
     centroids_xy,
     extract_polygons,
     extract_centroids,
     build_spatial_domain_grid,
     reconstruct_spatial_surface,
-    extract_graph_edges_and_degrees
+    extract_graph_edges_and_degrees,
+    polygons_intersect
 
 end # module Partitioning

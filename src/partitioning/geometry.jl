@@ -254,7 +254,8 @@ function get_voronoi_polygons_and_edges(
                     final_coords[i] = get_coords_from_geom(clipped)
                     valid_geoms[i] = clipped
                 end
-            catch
+            catch err
+                @warn "Failed to clip Voronoi polygon against convex hull" cell = i exception = err
             end
         end
     end
@@ -599,6 +600,32 @@ function reconstruct_spatial_surface(
     end
 
     return (grid_x = grid_x, grid_y = grid_y, surface = surface_z)
+end
+
+"""
+    polygons_intersect(poly1::AbstractVector, poly2::AbstractVector) -> Bool
+
+Check whether two closed polygon rings intersect or touch using LibGEOS.
+"""
+function polygons_intersect(
+    poly1::AbstractVector,
+    poly2::AbstractVector
+)::Bool
+    (length(poly1) < 3 || length(poly2) < 3) && return false
+    try
+        ring1 = [[Float64(pt[1]), Float64(pt[2])] for pt in poly1]
+        ring2 = [[Float64(pt[1]), Float64(pt[2])] for pt in poly2]
+        ring1[1] != ring1[end] && push!(ring1, ring1[1])
+        ring2[1] != ring2[end] && push!(ring2, ring2[1])
+        lg_p1 = LibGEOS.Polygon([ring1])
+        lg_p2 = LibGEOS.Polygon([ring2])
+        !LibGEOS.isValid(lg_p1) && (lg_p1 = LibGEOS.buffer(lg_p1, 0.0))
+        !LibGEOS.isValid(lg_p2) && (lg_p2 = LibGEOS.buffer(lg_p2, 0.0))
+        return LibGEOS.intersects(lg_p1, lg_p2)
+    catch err
+        @warn "Failed to test polygon intersection" exception = err
+        return false
+    end
 end
 
 

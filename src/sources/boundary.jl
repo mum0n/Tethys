@@ -84,7 +84,7 @@ NamedTuple with interpolator functions (T, S), and with `u` and `v` as well when
 """
 function fetch_boundary_hydrography(source::Symbol;
     lon_range, lat_range, input_dir,
-    month::Int = 0, verbose::Bool = true, with_velocities::Bool = false)
+    month::Int = 0, year::Int = 1993, verbose::Bool = true, with_velocities::Bool = false)
     mkpath(input_dir)
     lon = (Float64(lon_range[1]), Float64(lon_range[2]))
     lat = (Float64(lat_range[1]), Float64(lat_range[2]))
@@ -115,8 +115,9 @@ function fetch_boundary_hydrography(source::Symbol;
         # variables it holds would have to be re-fetched and re-written to gain two more.
         # A second path costs one download of overlapping data and leaves every existing
         # cache valid.
+        glorys_yr = clamp(Int(year), 1993, 2020)
         suffix = with_velocities ? "_uv" : ""
-        p = joinpath(input_dir, "boundary_glorys_1993_$(lon[1])_$(lon[2])_$(lat[1])_$(lat[2])$(suffix).zarr")
+        p = joinpath(input_dir, "boundary_glorys_$(glorys_yr)_$(lon[1])_$(lon[2])_$(lat[1])_$(lat[2])$(suffix).zarr")
         if !isdir(p) && !isfile(p)
             nc = replace(p, ".zarr" => ".nc")
             # The central store holds a temperature-and-salinity subset. It has no
@@ -124,10 +125,10 @@ function fetch_boundary_hydrography(source::Symbol;
             # rather than silently served a subset that cannot answer the question.
             nc = isfile(nc) ? nc : (with_velocities ? nothing : _central_glorys_subset(lon, lat))
             if nc === nothing
-                verbose && println("Fetching GLORYS12V1 boundary subset (Copernicus Marine)...")
+                verbose && println("Fetching GLORYS12V1 boundary subset for $(glorys_yr) (Copernicus Marine)...")
                 Copernicus.fetch_copernicus_physics_subset(
                     lon_range = lon_range, lat_range = lat_range,
-                    start_date = "1993-01-01", end_date = "1993-12-31",
+                    start_date = "$(glorys_yr)-01-01", end_date = "$(glorys_yr)-12-31",
                     output_path = replace(p, ".zarr" => ".nc"),
                     dataset_id = "cmems_mod_glo_phy_my_0.083deg_P1M-m",
                     with_velocities = with_velocities
@@ -143,7 +144,7 @@ function fetch_boundary_hydrography(source::Symbol;
             # Convert to zarr. Whichever file the science wants, the interpolator below
             # reads one path, so the converted store is the cache and the .nc is kept as is.
             ds = load_dataset(nc; backend = :ncdatasets)
-            save_dataset(p, ds; backend = :zarr)
+            save_dataset(p, ds; backend = :zarr, overwrite = true)
         end
         m = month == 0 ? collect(1:12) : [max(1, min(12, month))]
         tracers = build_boundary_tracer_interpolators(p, p; T_name = "thetao", S_name = "so",
@@ -238,6 +239,55 @@ function _apply_boundary_permutation(data, plon, plat, pdep)
 end
 
 """
+    _fill_boundary_horizontal_nans!(data; passes = 30) -> data
+
+Extrapolate valid ocean values horizontally into adjacent NaN coastal and bank-flank
+cells at each constant-depth level prior to vertical downward extrapolation. Prevents
+global domain-mean replacement values (skewed by offshore Gulf Stream water) from
+bleeding into cold, low-salinity coastal shelf currents under trilinear interpolation.
+"""
+function _fill_boundary_horizontal_nans!(data, passes::Int = 30)
+    nx, ny, nz = size(data)
+    (nx < 2 || ny < 2 || passes <= 0) && return data
+    buf = Matrix{Float64}(undef, nx, ny)
+    @inbounds for k in 1:nz
+        slice = @view data[:, :, k]
+        any(isnan, slice) || continue
+        any(!isnan, slice) || continue
+        for _ in 1:passes
+            changed = false
+            for j in 1:ny, i in 1:nx
+                v = slice[i, j]
+                if !isnan(v)
+                    buf[i, j] = v
+                    continue
+                end
+                s = 0.0
+                n = 0
+                for jj in max(1, j - 1):min(ny, j + 1), ii in max(1, i - 1):min(nx, i + 1)
+                    (ii == i && jj == j) && continue
+                    nb = slice[ii, jj]
+                    if !isnan(nb)
+                        w = (ii == i || jj == j) ? 2.0 : 1.0
+                        s += w * nb
+                        n += (ii == i || jj == j) ? 2 : 1
+                    end
+                end
+                if n > 0
+                    buf[i, j] = s / n
+                    changed = true
+                else
+                    buf[i, j] = NaN
+                end
+            end
+            slice .= buf
+            changed || break
+        end
+    end
+    return data
+end
+
+"""
     _fill_boundary_nans!(data, deps) -> data
 
 Fill NaNs downward through the water column with the deepest valid value above them.
@@ -283,8 +333,8 @@ end
 Build (lon, lat, z, t) interpolators for boundary T and S from Tethys files.
 
 # Arguments
-- `temp_file`: Path to temperature GeoDataset
-- `salt_file`: Path to salinity GeoDataset
+- `temp_file`: Path to temperature TethysDataset
+- `salt_file`: Path to salinity TethysDataset
 - `T_name`: Temperature variable name
 - `S_name`: Salinity variable name
 - `months`: Months to average (if time dimension present)
@@ -297,7 +347,7 @@ function build_boundary_tracer_interpolators(
     T_name::AbstractString = "t_an", S_name::AbstractString = "s_an",
     months::Vector{Int} = [1]
 )
-    # Load temperature GeoDataset
+    # Load temperature TethysDataset
     temp_ds = load_dataset(temp_file)
     salt_ds = load_dataset(salt_file)
 
@@ -324,9 +374,10 @@ function build_boundary_tracer_interpolators(
     T_data = _apply_boundary_permutation(T_data, plon, plat, pdep)
     S_data = _apply_boundary_permutation(S_data, plon, plat, pdep)
 
-    # Fill downward from the deepest valid value, then replace what is left with the
-    # domain average: a fully dry land column has no water in it at all, and the sponge
-    # should not be asked about it.
+    # Extrapolate horizontally along each depth level into coastal/seabed margins first,
+    # then fill remaining deep pockets downward from the deepest valid water above them.
+    _fill_boundary_horizontal_nans!(T_data, 30)
+    _fill_boundary_horizontal_nans!(S_data, 30)
     _fill_boundary_nans!(T_data, deps)
     _fill_boundary_nans!(S_data, deps)
 
@@ -378,6 +429,8 @@ function build_boundary_velocity_interpolators(
     u_data = _apply_boundary_permutation(u_data, plon, plat, pdep)
     v_data = _apply_boundary_permutation(v_data, plon, plat, pdep)
 
+    _fill_boundary_horizontal_nans!(u_data, 2)
+    _fill_boundary_horizontal_nans!(v_data, 2)
     _fill_boundary_nans!(u_data, deps)
     _fill_boundary_nans!(v_data, deps)
     _replace_boundary_nans!(u_data, 0.0)

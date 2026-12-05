@@ -52,8 +52,9 @@ function discretize_data(
     end
 
     function get_idx(x::Real, breaks, n_categories)
-        raw_idx = searchsortedfirst(breaks, x) - 1
-        return clamp(raw_idx, 1, n_categories)
+        (first(breaks) <= x <= last(breaks)) || throw(DomainError(
+            x, "Value $x is outside discretization breaks [$(first(breaks)), $(last(breaks))]."))
+        return x == last(breaks) ? n_categories : searchsortedlast(breaks, x)
     end
 
     idx = map(x -> get_idx(x, brks, N_cat), X)
@@ -248,12 +249,12 @@ function spatial_block_cv(
         xmin, xmax = extrema(s_x)
         ymin, ymax = extrema(s_y)
         side = ceil(Int, sqrt(n_folds))
-        x_bins = range(xmin, stop=xmax + 1e-6, length=side + 1)
-        y_bins = range(ymin, stop=ymax + 1e-6, length=side + 1)
+        x_bins = range(xmin, stop = xmax, length = side + 1)
+        y_bins = range(ymin, stop = ymax, length = side + 1)
         folds = zeros(Int, n)
         for i in 1:n
-            bx = clamp(searchsortedfirst(x_bins, s_x[i]) - 1, 1, side)
-            by = clamp(searchsortedfirst(y_bins, s_y[i]) - 1, 1, side)
+            bx = s_x[i] == xmax ? side : searchsortedlast(x_bins, s_x[i])
+            by = s_y[i] == ymax ? side : searchsortedlast(y_bins, s_y[i])
             cell_id = (by - 1) * side + bx
             folds[i] = ((cell_id - 1) % n_folds) + 1
         end

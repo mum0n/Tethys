@@ -14,17 +14,15 @@ Supports:
 using Dates
 using TOML
 using Statistics
-using ..Types: GeoDataset, GeoArray, Dimension, CoordinateSystem
+using ..Types: TethysDataset, TethysArray, Dimension, CoordinateSystem
 using ..StorageRegistry
 using ..Coordinates: bounding_box
-import ..open_geostorage, ..close_geostorage, ..write_storage_variable!
+import ..open_tethys_storage, ..close_tethys_storage, ..write_storage_variable!
 
 export RegionalCubeConfig,
        load_cube_config,
        standard_ocean_depths,
-       assimilate_regional_cube,
-       build_cube_hsi_evaluator,
-       evaluate_bioenergetic_scope
+       assimilate_regional_cube
 
 """
     RegionalCubeConfig
@@ -280,9 +278,9 @@ function assimilate_regional_cube(config::RegionalCubeConfig; verbose::Bool = tr
     n_lat = length(lat_coords)
     n_depth = length(depth_coords)
 
-    # 2. Open or create GeoStorage destination
+    # 2. Open or create TethysStorage destination
     mkpath(dirname(config.output_path))
-    storage = open_geostorage(config.output_path; backend = :zarr, read_only = false)
+    storage = open_tethys_storage(config.output_path; backend = :zarr, read_only = false)
 
     # 3. Write Coordinate Axes
     verbose && println("Writing coordinate axes...")
@@ -401,7 +399,7 @@ function assimilate_regional_cube(config::RegionalCubeConfig; verbose::Bool = tr
 
     write_storage_variable!(storage, "_provenance", provenance)
 
-    close_geostorage(storage)
+    close_tethys_storage(storage)
     verbose && println("Assimilation completed successfully: $(config.output_path)")
     verbose && println(string("Provenance: ",
                               join(["$(k) <- $(v)" for (k, v) in sort(collect(provenance))],
@@ -476,7 +474,7 @@ const CUBE_VARIABLE_LAYOUT = Dict{Symbol, Symbol}(
 )
 
 """
-    _cube_field_name(ds::GeoDataset, variable::Symbol) -> String or nothing
+    _cube_field_name(ds::TethysDataset, variable::Symbol) -> String or nothing
 
 The variable in `ds` that provides cube variable `variable`.
 
@@ -503,7 +501,7 @@ const CUBE_FIELD_SPELLINGS = Dict{Symbol, Vector{String}}(
     :chlorophyll_a     => ["chlorophyll_a", "chl", "chla"],
 )
 
-function _cube_field_name(ds::GeoDataset, variable::Union{Symbol, String})
+function _cube_field_name(ds::TethysDataset, variable::Union{Symbol, String})
     want = Symbol(variable)
     spellings = get(CUBE_FIELD_SPELLINGS, want, [string(want)])
     for spelling in spellings
@@ -513,7 +511,7 @@ function _cube_field_name(ds::GeoDataset, variable::Union{Symbol, String})
 end
 
 """
-    _cube_to_layout(ga::GeoArray, layout::Symbol = :lon_lat_depth_time) -> Array
+    _cube_to_layout(ga::TethysArray, layout::Symbol = :lon_lat_depth_time) -> Array
 
 Bring one source field into the layout `layout` names.
 
@@ -525,7 +523,7 @@ not a guess about the file: `:lon_lat_depth_time` for volumetric fields,
 benthic field. Axes the source lacks are appended as length 1, which is the only way to
 say "does not vary along this axis" in an N-d array.
 """
-function _cube_to_layout(ga::GeoArray, layout::Symbol = :lon_lat_depth_time)
+function _cube_to_layout(ga::TethysArray, layout::Symbol = :lon_lat_depth_time)
     wanted = if layout === :lon_lat_depth_time
         (:lon, :lat, :depth, :time)
     elseif layout === :lon_lat_time
@@ -577,153 +575,6 @@ function _cube_chunks(config, shape)
     ntuple(i -> max(1, min(shape[i], [config.chunk_sizes.lon, config.chunk_sizes.lat,
                                       config.chunk_sizes.depth, config.chunk_sizes.time][i])),
            length(shape))
-end
-
-"""
-    evaluate_bioenergetic_scope(
-        temp::Real,
-        dissolved_o2::Real,
-        ph::Real;
-        t_opt::Real = 3.0,
-        t_max::Real = 10.0,
-        k_o2::Real = 60.0,
-        ph_ref::Real = 8.1
-    )::Float64
-
-Evaluate metabolic scope factor \$\\mu \\in [0, 1]\$ as a joint function of
-temperature \$T\$, dissolved oxygen \$[\\mathrm{O}_2]\$, and pH:
-```math
-\\mu = \\mu_{\\max}(T) \\cdot \\frac{[\\mathrm{O}_2]}{K_{O2} + [\\mathrm{O}_2]} \\cdot f(\\mathrm{pH})
-```
-where thermal performance follows an asymmetric Gaussian-logistic curve, oxygen
-follows Michaelis-Menten saturation kinetics, and pH modulates physiological acid-base balance.
-"""
-function evaluate_bioenergetic_scope(
-    temp::Real,
-    dissolved_o2::Real,
-    ph::Real;
-    t_opt::Real = 3.0,
-    t_max::Real = 10.0,
-    k_o2::Real = 60.0,
-    ph_ref::Real = 8.1
-)::Float64
-    T = Float64(temp)
-    o2 = max(0.0, Float64(dissolved_o2))
-    val_ph = Float64(ph)
-
-    # 1. Thermal response: asymmetric peak around t_opt, zero above t_max
-    mu_t = if T >= t_max
-        0.0
-    elseif T < -1.5
-        0.05
-    else
-        exp(-0.5 * ((T - t_opt) / 2.5)^2)
-    end
-
-    # 2. Oxygen kinetics (Michaelis-Menten)
-    # Severe hypoxia penalty when [O2] < 60 μmol/kg
-    mu_o2 = o2 / (k_o2 + o2)
-
-    # 3. Acidification stress: mild logistic attenuation below reference pH
-    mu_ph = 1.0 / (1.0 + exp(-8.0 * (val_ph - (ph_ref - 0.4))))
-
-    scope = mu_t * mu_o2 * mu_ph
-    return scope < 0.0 ? 0.0 : (scope > 1.0 ? 1.0 : scope)
-end
-
-"""
-    build_cube_hsi_evaluator(cube_path::AbstractString) -> Function
-
-Construct a callable `(lon, lat, depth, month) -> Float64` evaluating habitat suitability
-from a unified environmental Zarr cube.
-
-The depth term is the deterministic habitat envelope; the thermal and oxygen terms come
-from the cube's own `temperature` and `dissolved_oxygen` fields, interpolated trilinearly
-at the requested point. A cube that lacks either variable cannot produce a thermal or
-oxygen term, and this function says so instead of substituting a constant: a suitability
-index that silently ignores the environment it is meant to describe is worse than an
-error.
-
-# Arguments
-- `cube_path`: Zarr cube written by `assimilate_regional_cube`
-
-# Returns
-`(lon, lat, depth, month) -> hsi ∈ [0, 1]`.
-"""
-function build_cube_hsi_evaluator(cube_path::AbstractString)
-    is_cached(cube_path) || error("Cube not found: $(cube_path)")
-    storage = open_geostorage(cube_path; backend = :zarr, read_only = true)
-    try
-        present = list_storage_variables(storage)
-        lons = vec(Float64.(read_storage_variable(storage, "lon")))
-        lats = vec(Float64.(read_storage_variable(storage, "lat")))
-        haskey(storage.handle, "elevation") || error("$(cube_path) has no elevation")
-        depths = haskey(storage.handle, "depth") ?
-                 vec(Float64.(read_storage_variable(storage, "depth"))) :
-                 standard_ocean_depths()
-
-        for name in ("temperature", "dissolved_oxygen")
-            haskey(storage.handle, name) ||
-                error("$(cube_path) has no $(name) field, so a habitat index that " *
-                      "depends on it cannot be built. Re-run `assimilate_regional_cube` " *
-                      "with a source for $(name), or drop it from the index.")
-        end
-        temp = Float64.(read_storage_variable(storage, "temperature"))
-        o2 = Float64.(read_storage_variable(storage, "dissolved_oxygen"))
-        # Air cells are NaN: a point outside the water column is not habitat, not zero
-        # suitability by accident.
-        elev = Float64.(read_storage_variable(storage, "elevation"))
-
-        function sample(field, lon, lat, depth, month)
-            (lon < lons[1] || lon > lons[end] || lat < lats[1] || lat > lats[end]) &&
-                error("Coordinate ($(lon), $(lat)) is outside cube spatial extent [$(lons[1])..$(lons[end]), $(lats[1])..$(lats[end])].")
-            (month < 1 || month > size(field, 4)) &&
-                error("Month $(month) is outside valid range [1, $(size(field, 4))].")
-
-            i = searchsortedfirst(lons, Float64(lon))
-            i = min(max(1, i), length(lons) - 1)
-            j = searchsortedfirst(lats, Float64(lat))
-            j = min(max(1, j), length(lats) - 1)
-            k = length(depths) > 1 ?
-                min(max(1, searchsortedfirst(depths, abs(Float64(depth)))), length(depths) - 1) : 1
-            m = Int(month)
-            return field[i, j, k, m]
-        end
-
-        return function (lon::Real, lat::Real, depth::Real, month::Int = 1)
-            z = abs(Float64(depth))
-            s_z = if z <= 20.0 || z >= 400.0
-                0.0
-            else
-                g_raw = exp(-0.5 * ((z - 150.0) / 50.0)^2)
-                w_z = z < 150.0 ?
-                    0.5 * (1.0 - cos(pi * (z - 20.0) / (150.0 - 20.0))) :
-                    0.5 * (1.0 + cos(pi * (z - 150.0) / (400.0 - 150.0)))
-                g_raw * w_z
-            end
-            s_z == 0.0 && return 0.0
-
-            (lon < lons[1] || lon > lons[end] || lat < lats[1] || lat > lats[end]) &&
-                error("Coordinate ($(lon), $(lat)) is outside cube spatial extent.")
-
-            i = min(max(1, searchsortedfirst(lons, Float64(lon))), length(lons))
-            j = min(max(1, searchsortedfirst(lats, Float64(lat))), length(lats))
-            z > -elev[i, j] && return 0.0
-
-            tt = sample(temp, lon, lat, z, month)
-            oo = sample(o2, lon, lat, z, month)
-            (isfinite(tt) && isfinite(oo)) || return 0.0
-
-            # Thermal and oxygen tolerances of a Northwest Atlantic shelf species.
-            s_t = tt < 0.0 ? 0.0 : (tt > 18.0 ? 0.0 : exp(-0.5 * ((tt - 8.0) / 5.0)^2))
-            s_o2 = oo < 60.0 ? 0.0 : min(1.0, max(0.0, oo / 300.0))
-
-            hsi = s_z * s_t * s_o2
-            return min(1.0, max(0.0, hsi))
-        end
-    finally
-        close_geostorage(storage)
-    end
 end
 
 """

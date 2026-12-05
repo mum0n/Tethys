@@ -5,7 +5,7 @@ High-level API: querying values at points.
 export sample_dataset, sample_profile, sample_timeseries
 
 """
-    sample_dataset(ds::GeoDataset, varnames::Vector{String}; kwargs...) -> Dict{String, Any}
+    sample_dataset(ds::TethysDataset, varnames::Vector{String}; kwargs...) -> Dict{String, Any}
 
 Query values at specific coordinate points.
 
@@ -23,14 +23,14 @@ vals = sample_dataset(ds, ["temperature", "salinity"], lon=-65.0, lat=45.0, dept
 vals = sample_dataset(ds, ["temperature"], lon=[-65.0, -66.0], lat=[45.0, 46.0])
 ```
 """
-function sample_dataset(ds::GeoDataset, varnames::Vector{String}; kwargs...)
+function sample_dataset(ds::TethysDataset, varnames::Vector{String}; kwargs...)
     return values_at(ds, varnames; kwargs...)
 end
 
 
 # Convenience: vertical profile
 """
-    sample_profile(ds::GeoDataset, varnames::Vector{String}; lon, lat, time=nothing) -> Dict
+    sample_profile(ds::TethysDataset, varnames::Vector{String}; lon, lat, time=nothing) -> Dict
 
 Get a vertical profile at a location, returning the depths it used alongside the values.
 
@@ -40,7 +40,7 @@ naming the dimensions present, rather than a request silently dropped: the old d
 (`time = 0.0`) forced an axis many datasets do not have, so every profile of a
 time-bathymetry-like set failed.
 """
-function sample_profile(ds::GeoDataset, varnames::Vector{String}; lon, lat, time=nothing)
+function sample_profile(ds::TethysDataset, varnames::Vector{String}; lon, lat, time=nothing)
     depths = ds.coords[:depth].data
     kwargs = Dict{Symbol, Any}(:lon => lon, :lat => lat, :depth => depths)
     if haskey(ds.dims, :time)
@@ -55,7 +55,7 @@ end
 
 # Convenience: time series
 """
-    sample_timeseries(ds::GeoDataset, varnames::Vector{String}; lon, lat, depth=nothing) -> Dict
+    sample_timeseries(ds::TethysDataset, varnames::Vector{String}; lon, lat, depth=nothing) -> Dict
 
 Get a time series at a location, over the dataset's `:time` axis.
 
@@ -63,7 +63,7 @@ Get a time series at a location, over the dataset's `:time` axis.
 value on it. Passing it explicitly for a dataset that has no `:depth` is an error, for the
 the reason `sample_profile` documents.
 """
-function sample_timeseries(ds::GeoDataset, varnames::Vector{String}; lon, lat, depth=nothing)
+function sample_timeseries(ds::TethysDataset, varnames::Vector{String}; lon, lat, depth=nothing)
     times = ds.coords[:time].data
     kwargs = Dict{Symbol, Any}(:lon => lon, :lat => lat, :time => times)
     if haskey(ds.dims, :depth)

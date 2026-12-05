@@ -2,14 +2,16 @@
     config.jl
 
 Unified configuration management, TOML reading/writing, parameter schema validation,
-and environment variable substitution.
+and strict typed configuration accessors.
 """
 module Config
 
 using TOML
 
 export load_config, save_config, get_config_value, validate_config,
-       resolve_config_path
+       resolve_config_path, parse_file, require_section, require_key,
+       load_float, load_int, load_bool, load_reals, load_ints,
+       positive, non_negative, unit_range_ok
 
 """
     load_config(path_or_dict; base_dir = "") -> Dict{String, Any}
@@ -88,6 +90,93 @@ function validate_config(config::AbstractDict, required_sections::Vector{String}
         haskey(config, sec) || error("Missing required configuration section: [$(sec)]")
     end
     return true
+end
+
+"""
+    parse_file(path::AbstractString) -> Dict{String, Any}
+
+Read a TOML configuration file, raising an informative error if missing or invalid.
+"""
+function parse_file(path::AbstractString)::Dict{String, Any}
+    isfile(path) || error("Configuration file not found: $path")
+    try
+        return TOML.parsefile(path)
+    catch err
+        error("Configuration file $path could not be parsed as TOML: $(sprint(showerror, err))")
+    end
+end
+
+"""
+    require_section(table::AbstractDict, section::AbstractString, path::AbstractString) -> AbstractDict
+
+Return `table[section]`, raising an error if absent or not a TOML table.
+"""
+function require_section(table::AbstractDict, section::AbstractString, path::AbstractString)
+    haskey(table, section) ||
+        error("Configuration file $path is missing required section [$section].")
+    v = table[section]
+    v isa AbstractDict ||
+        error("Configuration file $path: section [$section] must be a TOML table.")
+    return v
+end
+
+"""
+    require_key(table::AbstractDict, key::AbstractString, where::AbstractString) -> Any
+
+Return `table[key]`, raising an error naming `key` and `where` if absent.
+"""
+function require_key(table::AbstractDict, key::AbstractString, where::AbstractString)
+    haskey(table, key) ||
+        error("Missing required configuration key '$key' in $where. Add it to the configuration file.")
+    return table[key]
+end
+
+_as_float(v, key, where) = v isa Real ? Float64(v) :
+    error("Configuration key '$key' in $where must be a real number, got $(typeof(v)).")
+_as_int(v, key, where) = v isa Integer ? Int(v) :
+    error("Configuration key '$key' in $where must be an integer, got $(typeof(v)).")
+_as_bool(v, key, where) = v isa Bool ? v :
+    error("Configuration key '$key' in $where must be true or false, got $(typeof(v)).")
+_reals(v, key, where) = (v isa AbstractVector && all(x -> x isa Real, v)) ?
+    Float64.(v) :
+    error("Configuration key '$key' in $where must be a vector of real numbers.")
+
+load_float(table::AbstractDict, key::AbstractString, where::AbstractString) =
+    _as_float(require_key(table, key, where), key, where)
+
+load_int(table::AbstractDict, key::AbstractString, where::AbstractString) =
+    _as_int(require_key(table, key, where), key, where)
+
+load_bool(table::AbstractDict, key::AbstractString, where::AbstractString) =
+    _as_bool(require_key(table, key, where), key, where)
+
+load_reals(table::AbstractDict, key::AbstractString, where::AbstractString) =
+    _reals(require_key(table, key, where), key, where)
+
+function load_ints(table::AbstractDict, key::AbstractString, where::AbstractString)
+    v = require_key(table, key, where)
+    v isa AbstractVector ||
+        error("Configuration key '$key' in $where must be a vector of integers.")
+    return [_as_int(x, key, "$where (element of '$key')") for x in v]
+end
+
+function positive(table::AbstractDict, key::AbstractString, where::AbstractString)
+    v = load_float(table, key, where)
+    v > 0 || error("Configuration key '$key' in $where must be strictly positive, got $v.")
+    return v
+end
+
+function non_negative(table::AbstractDict, key::AbstractString, where::AbstractString)
+    v = load_float(table, key, where)
+    v >= 0 || error("Configuration key '$key' in $where must be non-negative, got $v.")
+    return v
+end
+
+function unit_range_ok(table::AbstractDict, key::AbstractString, where::AbstractString)
+    v = load_float(table, key, where)
+    (0 <= v <= 1) ||
+        error("Configuration key '$key' in $where must lie in [0, 1], got $v.")
+    return v
 end
 
 end # module Config

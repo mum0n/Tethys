@@ -41,13 +41,14 @@ function regrid_2d_field(
 )
     lons = Float64.(collect(src_lon))
     lats = Float64.(collect(src_lat))
-    size(lons, 1) * size(lats, 1) == length(src_data) || error(
-        "Source field dimension $(size(src_data)) does not match axis lengths " *
-        "$(length(lons)) x $(length(lats)).")
-
     field = Array{Float64}(src_data)
-    if size(field) == (length(lats), length(lons))
+    if size(field) == (length(lons), length(lats))
+        # Already in (lon, lat) order
+    elseif length(lons) != length(lats) && size(field) == (length(lats), length(lons))
         field = permutedims(field, (2, 1))
+    else
+        error("Source field dimension $(size(src_data)) does not match axis lengths " *
+              "$(length(lons)) x $(length(lats)).")
     end
 
     if !issorted(lons)
@@ -75,7 +76,7 @@ end
 
 """
     regrid_2d_field(
-        src_ds::GeoDataset,
+        src_ds::TethysDataset,
         src_var::String,
         target_lon::AbstractVector,
         target_lat::AbstractVector
@@ -85,7 +86,7 @@ Regrid a 2-D variable from a dataset by resolving its axes and delegating to the
 raw-array method above.
 """
 function regrid_2d_field(
-    src_ds::GeoDataset,
+    src_ds::TethysDataset,
     src_var::String,
     target_lon::AbstractVector,
     target_lat::AbstractVector
@@ -94,12 +95,14 @@ function regrid_2d_field(
     src_ga = src_ds.variables[src_var]
     src_lons, _ = axis(src_ds, :lon)
     src_lats, _ = axis(src_ds, :lat)
-    return regrid_2d_field(src_lons, src_lats, src_ga.data, target_lon, target_lat)
+    perm = dim_permutation(src_ga.dims, :lon, :lat)
+    data = perm == [1, 2] ? src_ga.data : permutedims(src_ga.data, perm)
+    return regrid_2d_field(src_lons, src_lats, data, target_lon, target_lat)
 end
 
 """
     regrid_3d_field(
-        src_ds::GeoDataset,
+        src_ds::TethysDataset,
         src_var::String,
         target_lon::AbstractVector,
         target_lat::AbstractVector,
@@ -110,7 +113,7 @@ Interpolate a 3D field variable `(lon, lat, depth)` onto target coordinate axes
 using trilinear interpolation with flat boundary extrapolation.
 
 # Arguments
-- `src_ds::GeoDataset`: Source dataset containing `src_var`.
+- `src_ds::TethysDataset`: Source dataset containing `src_var`.
 - `src_var::String`: Variable identifier to interpolate.
 - `target_lon::AbstractVector`: Target longitude coordinates.
 - `target_lat::AbstractVector`: Target latitude coordinates.
@@ -121,7 +124,7 @@ using trilinear interpolation with flat boundary extrapolation.
   `(length(target_lon), length(target_lat), length(target_depth))`.
 """
 function regrid_3d_field(
-    src_ds::GeoDataset,
+    src_ds::TethysDataset,
     src_var::String,
     target_lon::AbstractVector,
     target_lat::AbstractVector,
@@ -137,8 +140,9 @@ function regrid_3d_field(
     src_deps, _ = axis(src_ds, :depth)
 
     if ndims(src_data) == 3
-        if size(src_data, 1) == length(src_lats) && size(src_data, 2) == length(src_lons)
-            src_data = permutedims(src_data, (2, 1, 3))
+        perm = dim_permutation(src_ga.dims, :lon, :lat, :depth)
+        if perm != [1, 2, 3]
+            src_data = permutedims(src_data, perm)
         end
     end
 

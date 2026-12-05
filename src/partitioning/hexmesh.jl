@@ -41,28 +41,28 @@ function lonlat_to_xy_km(
     crs = nothing,
     datum = WGS84Latest
 )::Tuple{Float64, Float64}
-    if !isnothing(crs) && _HAS_COORDSYS
-        try
-            source_pt = LatLon{datum}(lat, lon)
-            proj_pt = convert(crs, source_pt)
+    if !isnothing(crs)
+        resolved_crs = resolve_crs(crs)
+        isnothing(resolved_crs) && throw(ArgumentError("Cannot resolve CRS specification: $(repr(crs))"))
 
-            x_km = Float64(ustrip(u"km", proj_pt.x))
-            y_km = Float64(ustrip(u"km", proj_pt.y))
+        source_pt = LatLon{datum}(lat, lon)
+        proj_pt = convert(resolved_crs, source_pt)
 
-            # If a local custom center is provided, subtract it to get relative offsets
-            if !isnothing(center_lon) && !isnothing(center_lat)
-                center_pt = LatLon{datum}(center_lat, center_lon)
-                proj_center = convert(crs, center_pt)
-                x_km -= Float64(ustrip(u"km", proj_center.x))
-                y_km -= Float64(ustrip(u"km", proj_center.y))
-            end
+        x_km = Float64(ustrip(u"km", proj_pt.x))
+        y_km = Float64(ustrip(u"km", proj_pt.y))
 
-            return (x_km, y_km)
-        catch
+        # If a local custom center is provided, subtract it to get relative offsets
+        if !isnothing(center_lon) && !isnothing(center_lat)
+            center_pt = LatLon{datum}(center_lat, center_lon)
+            proj_center = convert(resolved_crs, center_pt)
+            x_km -= Float64(ustrip(u"km", proj_center.x))
+            y_km -= Float64(ustrip(u"km", proj_center.y))
         end
+
+        return (x_km, y_km)
     end
     
-    # Fallback to local tangent plane (requires a center to function, defaults to 0.0)
+    # Local equirectangular tangent plane when no CRS is specified
     c_lon = isnothing(center_lon) ? 0.0 : Float64(center_lon)
     c_lat = isnothing(center_lat) ? 0.0 : Float64(center_lat)
     
@@ -109,31 +109,31 @@ function xy_km_to_lonlat(
     crs = nothing,
     datum = WGS84Latest
 )::Tuple{Float64, Float64}
-    if !isnothing(crs) && _HAS_COORDSYS
-        try
-            abs_x = x * 1.0u"km"
-            abs_y = y * 1.0u"km"
+    if !isnothing(crs)
+        resolved_crs = resolve_crs(crs)
+        isnothing(resolved_crs) && throw(ArgumentError("Cannot resolve CRS specification: $(repr(crs))"))
 
-            # If a local custom center was used, add it back to get absolute CRS coordinates
-            if !isnothing(center_lon) && !isnothing(center_lat)
-                center_pt = LatLon{datum}(center_lat, center_lon)
-                proj_center = convert(crs, center_pt)
-                abs_x += proj_center.x
-                abs_y += proj_center.y
-            end
+        abs_x = x * 1.0u"km"
+        abs_y = y * 1.0u"km"
 
-            proj_pt = crs(abs_x, abs_y)
-            lonlat_pt = convert(LatLon{datum}, proj_pt)
-
-            out_lon = Float64(ustrip(u"°", lonlat_pt.lon))
-            out_lat = Float64(ustrip(u"°", lonlat_pt.lat))
-
-            return (out_lon, out_lat)
-        catch
+        # If a local custom center was used, add it back to get absolute CRS coordinates
+        if !isnothing(center_lon) && !isnothing(center_lat)
+            center_pt = LatLon{datum}(center_lat, center_lon)
+            proj_center = convert(resolved_crs, center_pt)
+            abs_x += proj_center.x
+            abs_y += proj_center.y
         end
+
+        proj_pt = resolved_crs(abs_x, abs_y)
+        lonlat_pt = convert(LatLon{datum}, proj_pt)
+
+        out_lon = Float64(ustrip(u"°", lonlat_pt.lon))
+        out_lat = Float64(ustrip(u"°", lonlat_pt.lat))
+
+        return (out_lon, out_lat)
     end
     
-    # Fallback local tangent plane
+    # Local equirectangular tangent plane when no CRS is specified
     c_lon = isnothing(center_lon) ? 0.0 : Float64(center_lon)
     c_lat = isnothing(center_lat) ? 0.0 : Float64(center_lat)
     

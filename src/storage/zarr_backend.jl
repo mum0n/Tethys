@@ -16,7 +16,7 @@ in full because every selection is resolved by searching them.
 
 using Zarr
 
-struct ZarrBackend <: GeoBackend end
+struct ZarrBackend <: TethysBackend end
 
 """
     _zarr_dims_to_tuple(var_shape, dims, coords, attrs=Dict()) -> Tuple{Vararg{Dimension}}
@@ -25,7 +25,7 @@ Dimension records for a variable of shape `var_shape`, matched against explicit 
 attributes (`_ARRAY_DIMENSIONS`) if present, or inferred from `dims` and `coords`.
 """
 function _zarr_dims_to_tuple(var_shape, dims::Dict{Symbol, Dimension},
-                             coords::Dict{Symbol, GeoArray},
+                             coords::Dict{Symbol, TethysArray},
                              attrs::AbstractDict = Dict{String, Any}())
     dim_attr = get(attrs, "_ARRAY_DIMENSIONS", nothing)
     names = if dim_attr isa AbstractVector && length(dim_attr) == length(var_shape)
@@ -76,7 +76,7 @@ function backend_open(backend::ZarrBackend, uri::AbstractString; kwargs...)
     end
 
     crs = CoordinateSystem(g.attrs)
-    coords = Dict{Symbol, GeoArray}()
+    coords = Dict{Symbol, TethysArray}()
     dims = Dict{Symbol, Dimension}()
 
     # A store that declared its dimensions carries them, and they win. The name heuristic
@@ -94,7 +94,7 @@ function backend_open(backend::ZarrBackend, uri::AbstractString; kwargs...)
             d = Dimension(name = d.name, size = d.size, coords = c, units = d.units,
                           standard_name = d.standard_name, dim_type = d.dim_type)
             dims[name] = d
-            coords[name] = GeoArray(c, (d,), crs, Dict{String, Any}())
+            coords[name] = TethysArray(c, (d,), crs, Dict{String, Any}())
         end
     end
 
@@ -108,18 +108,18 @@ function backend_open(backend::ZarrBackend, uri::AbstractString; kwargs...)
                       standard_name = get(obj.attrs, "standard_name", nothing),
                       calendar = get(obj.attrs, "calendar", nothing))
         dims[canon] = d
-        coords[canon] = GeoArray(c, (d,), crs, Dict(obj.attrs))
+        coords[canon] = TethysArray(c, (d,), crs, Dict(obj.attrs))
     end
 
-    vars = Dict{String, GeoArray}()
+    vars = Dict{String, TethysArray}()
     for k in data_names
         haskey(dims, Symbol(k)) && continue
         obj = g.arrays[k]
-        vars[k] = GeoArray(obj, _zarr_dims_to_tuple(size(obj), dims, coords, obj.attrs),
+        vars[k] = TethysArray(obj, _zarr_dims_to_tuple(size(obj), dims, coords, obj.attrs),
                            crs, Dict(obj.attrs))
     end
 
-    return GeoDataset(vars, coords, dims, crs, Dict(g.attrs), ZarrBackend(), path)
+    return TethysDataset(vars, coords, dims, crs, Dict(g.attrs), ZarrBackend(), path)
 end
 
 """
@@ -202,7 +202,7 @@ function create_zarr_template(uri::AbstractString;
                               dims::Dict{Symbol, Dimension},
                               attrs::Dict{String, Any} = Dict{String, Any}(),
                               variables::Vector{<:Tuple{String, Tuple, Vector{String}, Any}},
-                              compressor = nothing)
+                              compressor = Zarr.BloscCompressor(; cname = "zstd", clevel = 7, shuffle = 1))
     path = strip_scheme(uri)
     isdir(path) && rm(path; recursive = true)
     g = zgroup(path; attrs = merge(_dimension_record(dims), attrs))
@@ -269,7 +269,7 @@ function _dimension_record(dims::Dict{Symbol, <:Dimension})::Dict{String, Any}
 end
 
 function backend_write(backend::ZarrBackend, uri::AbstractString,
-                       ds::GeoDataset; kwargs...)
+                       ds::TethysDataset; kwargs...)
     path = strip_scheme(uri)
     if isdir(path)
         # Zarr.jl reopens existing arrays read-only and refuses to create a new array in a
@@ -321,8 +321,11 @@ function backend_write(backend::ZarrBackend, uri::AbstractString,
                           ga.attrs)
         var_chunks = get(ga.attrs, "chunks", get(ga.attrs, :chunks, nothing))
         chosen_chunks = isnothing(var_chunks) ? default_chunks(sz) : Tuple(var_chunks)
+        comp = eltype(ga.data) <: AbstractString ?
+               Zarr.ZstdCompressor(; level = 7) :
+               Zarr.BloscCompressor(; cname = "zstd", clevel = 7, shuffle = 1)
         zcreate(eltype(ga.data), g, name, sz...;
-                chunks = chosen_chunks, attrs = var_attrs)
+                chunks = chosen_chunks, attrs = var_attrs, compressor = comp)
         g.arrays[name][:] = ga.data
     end
 
@@ -339,4 +342,4 @@ function backend_capabilities(backend::ZarrBackend)
     BackendCapabilities(read = true, write = true, lazy = true, chunked = true)
 end
 
-backend_close(backend::ZarrBackend, ds::GeoDataset; kwargs...) = nothing
+backend_close(backend::ZarrBackend, ds::TethysDataset; kwargs...) = nothing

@@ -3,7 +3,7 @@
 # ==============================================================================
 
 using Downloads
-using JSON3
+using JSON
 using GeoInterface
 using GeoParquet
 using DataFrames
@@ -17,7 +17,7 @@ using DataFrames
         margin_deg::Real = 1.0,
         backend::Symbol = :geoparquet,
         verbose::Bool = true
-    ) -> GeoDataset
+    ) -> TethysDataset
 
 Fetch Natural Earth coastline as GeoParquet via Tethys.
 
@@ -31,7 +31,7 @@ Fetch Natural Earth coastline as GeoParquet via Tethys.
 - `verbose`: Print progress messages
 
 # Returns
-GeoDataset with coastline LineString geometries.
+TethysDataset with coastline LineString geometries.
 """
 function fetch_natural_earth_coastline(;
     lon_range::Tuple{Real, Real},
@@ -68,15 +68,15 @@ function fetch_natural_earth_coastline(;
 
     # Download and parse GeoJSON
     text = Downloads.download(url)
-    gj = JSON3.read(text)
+    gj = JSON.parsefile(text)
 
     # Build DataFrame for GeoParquet
     rows = []
     feature_id = 0
-    for feat in gj.features
-        geom = feat.geometry
-        if geom.type == "MultiLineString"
-            for (ring_idx, ring) in enumerate(geom.coordinates)
+    for feat in gj["features"]
+        geom = feat["geometry"]
+        if geom["type"] == "MultiLineString"
+            for (ring_idx, ring) in enumerate(geom["coordinates"])
                 feature_id += 1
                 lons = Float64[pt[1] for pt in ring]
                 lats = Float64[pt[2] for pt in ring]
@@ -115,9 +115,10 @@ function fetch_natural_earth_coastline(;
     end
 
     df = DataFrame(rows)
-    GeoParquet.write(output_path, df, (:geometry,))
+    isfile(output_path) && rm(output_path; force = true)
+    GeoParquet.write(output_path, df, (:geometry,); compression_codec = :zstd)
     
-    # Also load as GeoDataset for immediate use
+    # Also load as TethysDataset for immediate use
     ds = load_dataset(output_path; backend=backend)
     
     verbose && println("  kept $(length(rows)) coastline segments -> $(output_path)")
@@ -125,7 +126,7 @@ function fetch_natural_earth_coastline(;
 end
 
 """
-    load_coastline(filepath::AbstractString; backend=:geoparquet) -> GeoDataset
+    load_coastline(filepath::AbstractString; backend=:geoparquet) -> TethysDataset
 
 Load coastline from GeoParquet file.
 """

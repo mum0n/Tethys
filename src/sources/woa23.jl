@@ -13,7 +13,7 @@ using Statistics
                 output_dir = "inputs", include_o2 = true, backend = :zarr,
                 verbose = true, strict = true) -> NamedTuple
 
-Fetch WOA23 temperature, salinity, and oxygen climatology as GeoDatasets.
+Fetch WOA23 temperature, salinity, and oxygen climatology as TethysDatasets.
 
 # Arguments
 - `lon_range`: Longitude bounds (min, max)

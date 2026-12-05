@@ -16,7 +16,7 @@ using NCDatasets
 NetCDF backend. `format` selects the container NCDatasets writes (`"netcdf4"` by
 default, `"nczarr"` for a Zarr-backed NetCDF store).
 """
-struct NCDatasetsBackend <: GeoBackend
+struct NCDatasetsBackend <: TethysBackend
     format::String
     NCDatasetsBackend(; format::Union{Nothing, AbstractString} = nothing) = new(something(format, "netcdf4"))
 end
@@ -28,9 +28,9 @@ function backend_open(backend::NCDatasetsBackend, uri::AbstractString;
     fmt = something(format, _infer_format(path, backend))
     NCDataset(path, mode; format = fmt) do ds
         crs = _dataset_crs(ds)
-        coords = Dict{Symbol, GeoArray}()
+        coords = Dict{Symbol, TethysArray}()
         dims = Dict{Symbol, Dimension}()
-        vars = Dict{String, GeoArray}()
+        vars = Dict{String, TethysArray}()
 
         # Coordinate variables: the 1-D variable whose name is its own dimension.
         for (vname, v) in ds
@@ -44,18 +44,18 @@ function backend_open(backend::NCDatasetsBackend, uri::AbstractString;
                           standard_name = get(v.attrib, "standard_name", nothing),
                           calendar = get(v.attrib, "calendar", nothing))
             dims[canon] = d
-            coords[canon] = GeoArray(val, (d,), crs, Dict(v.attrib))
+            coords[canon] = TethysArray(val, (d,), crs, Dict(v.attrib))
         end
 
         for (vname, v) in ds
             if ndims(v) == 1 && NCDatasets.dimnames(v)[1] == vname
                 continue   # already read as a coordinate
             end
-            vars[vname] = GeoArray(_read_data(v), _dims_for(size(v), v, dims), crs,
+            vars[vname] = TethysArray(_read_data(v), _dims_for(size(v), v, dims), crs,
                                    Dict(v.attrib))
         end
 
-        return GeoDataset(vars, coords, dims, crs, Dict(ds.attrib), backend, path)
+        return TethysDataset(vars, coords, dims, crs, Dict(ds.attrib), backend, path)
     end
 end
 
@@ -98,10 +98,11 @@ function _infer_format(path::AbstractString, backend::NCDatasetsBackend)
 end
 
 """
-    _default_format(backend) -> String
+    _default_format(backend::NCDatasetsBackend) -> Symbol
 
-Container format for a new file. NetCDF-4 is used because it supports groups, strings,
-compression, and unlimited dimensions; the NCZarr backend-builder switches to `nczarr`.
+Container format for a new NetCDF file. NetCDF-4 (`:netcdf4`) is used by default because it
+supports groups, strings, compression, and unlimited dimensions; `:nczarr` is routed
+through `ZarrBackend()`.
 """
 _default_format(backend::NCDatasetsBackend) = Symbol(something(backend.format, "netcdf4"))
 
@@ -230,75 +231,91 @@ _nc_attrib_value(v::AbstractVector{Symbol}) = string.(v)
 _nc_attrib_value(v::Vector{Any}) = string.(v)
 _nc_attrib_value(v) = v
 
+function _write_nc_dataset!(ds_file, ds::TethysDataset)
+    for (dim, d) in ds.dims
+        # `ds_file.dim` and `ds_file` are keyed by String, so the guard must pass one:
+        # `haskey(ds_file.dim, dim)` with `dim` a Symbol is false for a dimension that is
+        # already there, and redefining it makes netCDF-c fail with -42 ("name in use")
+        # on the second `save_dataset` to the same path.
+        dname = string(dim)
+        if !haskey(ds_file.dim, dname)
+            defDim(ds_file, dname, d.is_unlimited ? Inf : d.size)
+        end
+        if d.coords !== nothing && !haskey(ds_file, dname)
+            coord_vals = collect(d.coords)
+            coord_attrib = Dict{String, Any}("units" => something(d.units, ""))
+            if eltype(coord_vals) <: Real && !(eltype(coord_vals) <: Bool)
+                coord_f = Float64.(coord_vals)
+                defVar(ds_file, dname, Float64, (dname,); attrib = coord_attrib)
+                ds_file[dname][:] = coord_f
+            else
+                defVar(ds_file, dname, eltype(coord_vals), (dname,); attrib = coord_attrib)
+                ds_file[dname][:] = coord_vals
+            end
+        end
+    end
+
+    for (name, ga) in ds.variables
+        vname = string(name)
+        sz = size(ga.data)
+        axes = [dimension_name(ga, i) for i in 1:length(sz)]
+        check_declared_dims(sz, axes, ds.dims)
+        if !haskey(ds_file, vname)
+            var_attrib = Dict(k => _nc_attrib_value(v) for (k, v) in ga.attrs)
+            # Variables whose data has been materialized in memory (unpacked to a
+            # floating type with NaN standing for missing) no longer carry valid
+            # packing metadata: netCDF rejects a `_FillValue` whose type does not
+            # match the variable's data (error -45), and a stale `scale_factor` /
+            # `add_offset` pair makes the NEXT read apply packing to already
+            # unpacked values, silently dividing them by a packing ratio. Only
+            # drop these attributes when the in-memory type cannot be the packed
+            # storage type; genuinely packed integer variables keep their round trip.
+            if eltype(ga.data) <: AbstractFloat
+                for drop_key in ("_FillValue", "missing_value", "scale_factor",
+                                 "add_offset", "valid_min", "valid_max",
+                                 "_ARRAY_DIMENSIONS")
+                    k = haskey(var_attrib, drop_key) ? drop_key :
+                        haskey(var_attrib, Symbol(drop_key)) ? Symbol(drop_key) : nothing
+                    if k !== nothing
+                        delete!(var_attrib, k)
+                    end
+                end
+            end
+            nc_comp_kw = eltype(ga.data) <: Number ? (; shuffle = true, deflatelevel = 7) : (;)
+            defVar(ds_file, vname, eltype(ga.data), tuple(string.(axes)...);
+                   attrib = var_attrib, nc_comp_kw...)
+        end
+        ds_file[vname][ntuple(_ -> Colon(), ndims(ga))...] = ga.data
+    end
+
+    dataset_attrs = copy(ds.attrs)
+    for (k, v) in coordinate_system_attributes(ds.crs)
+        if haskey(dataset_attrs, k) && string(dataset_attrs[k]) != string(v)
+            throw(ArgumentError("Dataset attribute $(repr(k)) conflicts with its CoordinateSystem."))
+        end
+        dataset_attrs[k] = v
+    end
+    for (k, v) in dataset_attrs
+        ds_file.attrib[k] = _nc_attrib_value(v)
+    end
+    return ds
+end
+
 function backend_write(backend::NCDatasetsBackend, uri::AbstractString,
-                       ds::GeoDataset; kwargs...)
+                       ds::TethysDataset; kwargs...)
     path = strip_scheme(uri)
     fmt = something(haskey(kwargs, :format) ? kwargs[:format] : nothing,
                      _default_format(backend))
     overwrite = get(kwargs, :overwrite, false)
     exists = isfile(path)
     if exists && overwrite
-        rm(path)
+        rm(path; force = true)
         exists = false
     end
 
     ds_file = NCDataset(path, exists ? "a" : "c"; format = fmt)
     try
-        for (dim, d) in ds.dims
-            # `ds_file.dim` and `ds_file` are keyed by String, so the guard must pass one:
-            # `haskey(ds_file.dim, dim)` with `dim` a Symbol is false for a dimension that is
-            # already there, and redefining it makes netCDF-c fail with -42 ("name in use")
-            # on the second `save_dataset` to the same path.
-            if !haskey(ds_file.dim, string(dim))
-                defDim(ds_file, dim, d.is_unlimited ? Inf : d.size)
-            end
-            if d.coords !== nothing && !haskey(ds_file, string(dim))
-                defVar(ds_file, dim, Float64, (dim,),
-                       attrib = Dict("units" => something(d.units, "")))
-                ds_file[dim][:] = collect(Float64, d.coords)
-            end
-        end
-
-        for (name, ga) in ds.variables
-            sz = size(ga.data)
-            axes = [dimension_name(ga, i) for i in 1:length(sz)]
-            check_declared_dims(sz, axes, ds.dims)
-            if !haskey(ds_file, name)
-                var_attrib = Dict(k => _nc_attrib_value(v) for (k, v) in ga.attrs)
-                # Variables whose data has been materialized in memory (unpacked to a
-                # floating type with NaN standing for missing) no longer carry valid
-                # packing metadata: netCDF rejects a `_FillValue` whose type does not
-                # match the variable's data (error -45), and a stale `scale_factor` /
-                # `add_offset` pair makes the NEXT read apply packing to already
-                # unpacked values, silently dividing them by a packing ratio. Only
-                # drop these attributes when the in-memory type cannot be the packed
-                # storage type; genuinely packed integer variables keep their round trip.
-                if eltype(ga.data) <: AbstractFloat
-                    for drop_key in ("_FillValue", "missing_value", "scale_factor",
-                                     "add_offset", "valid_min", "valid_max",
-                                     "_ARRAY_DIMENSIONS")
-                        k = haskey(var_attrib, drop_key) ? drop_key :
-                            haskey(var_attrib, Symbol(drop_key)) ? Symbol(drop_key) : nothing
-                        if k !== nothing
-                            delete!(var_attrib, k)
-                        end
-                    end
-                end
-                defVar(ds_file, name, eltype(ga.data), tuple(axes...); attrib = var_attrib)
-            end
-            ds_file[name][ntuple(_ -> Colon(), ndims(ga))...] = ga.data
-        end
-
-        dataset_attrs = copy(ds.attrs)
-        for (k, v) in coordinate_system_attributes(ds.crs)
-            if haskey(dataset_attrs, k) && string(dataset_attrs[k]) != string(v)
-                throw(ArgumentError("Dataset attribute $(repr(k)) conflicts with its CoordinateSystem."))
-            end
-            dataset_attrs[k] = v
-        end
-        for (k, v) in dataset_attrs
-            ds_file.attrib[k] = _nc_attrib_value(v)
-        end
+        _write_nc_dataset!(ds_file, ds)
     finally
         close(ds_file)
     end

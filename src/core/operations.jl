@@ -1,7 +1,7 @@
 """
-Generic backend-agnostic operations on GeoDataset.
+Generic backend-agnostic operations on TethysDataset.
 
-These functions work on the abstract GeoDataset container regardless of
+These functions work on the abstract TethysDataset container regardless of
 which backend produced it. Backends may override individual operations
 (`backend_slice`, `backend_select`, ...) for lazy/push-down evaluation;
 the default implementation lives here.
@@ -72,7 +72,7 @@ Resolve every keyword selection to indices against the dataset's own coordinates
 Raises for a dimension with no coordinate, a malformed range, or a value type that is
 neither a range, a vector, nor a number - a typo in a keyword is never silently ignored.
 """
-function _parse_dim_specs(ds::GeoDataset, kwargs)
+function _parse_dim_specs(ds::TethysDataset, kwargs)
     bounded = Dict{Symbol, DimSelection}()
     dropped = Dict{Symbol, Dropped}()
     for (k, v) in kwargs
@@ -106,7 +106,7 @@ end
 # ============================================================
 
 """
-    slice(ds::GeoDataset; kwargs...) -> GeoDataset
+    slice(ds::TethysDataset; kwargs...) -> TethysDataset
 
 Return a view of `ds` selected by coordinate range, coordinate list, or single value.
 
@@ -126,22 +126,22 @@ Dimensions not named are returned whole. The result satisfies
 `assert_dataset_invariants`, so a scalar selection reduces the rank everywhere,
 consistently.
 """
-function slice(ds::GeoDataset; kwargs...)
+function slice(ds::TethysDataset; kwargs...)
     bounded, dropped = _parse_dim_specs(ds, kwargs)
 
-    new_vars = Dict{String, GeoArray}()
+    new_vars = Dict{String, TethysArray}()
     for (name, ga) in ds.variables
         data, dims = _apply_selection(ga, bounded, dropped)
-        new_vars[name] = GeoArray(data, dims, ga.crs, ga.attrs)
+        new_vars[name] = TethysArray(data, dims, ga.crs, ga.attrs)
     end
 
-    new_coords = Dict{Symbol, GeoArray}()
+    new_coords = Dict{Symbol, TethysArray}()
     new_dims = Dict{Symbol, Dimension}()
     for (dim, ga) in ds.coords
         if haskey(bounded, dim)
             nc = vec(ga.data)[bounded[dim].indices]
             d = _with_new_coords(ga.dims[1], nc)
-            new_coords[dim] = GeoArray(nc, (d,), ga.crs, ga.attrs)
+            new_coords[dim] = TethysArray(nc, (d,), ga.crs, ga.attrs)
             new_dims[dim] = d
         elseif haskey(dropped, dim)
             # Rank-dropping selection: the dimension leaves variables, dims and coords.
@@ -161,7 +161,7 @@ function slice(ds::GeoDataset; kwargs...)
         attrs["selections"] = selections
     end
 
-    return GeoDataset(new_vars, new_coords, new_dims, ds.crs, attrs, ds.backend, ds.source)
+    return TethysDataset(new_vars, new_coords, new_dims, ds.crs, attrs, ds.backend, ds.source)
 end
 
 function _with_new_coords(dim::Dimension, coords::AbstractVector)::Dimension
@@ -173,7 +173,7 @@ end
 
 Index one variable by the parsed selections, dropping selected dimensions.
 """
-function _apply_selection(ga::GeoArray, bounded::Dict{Symbol, <:DimSelection},
+function _apply_selection(ga::TethysArray, bounded::Dict{Symbol, <:DimSelection},
                           dropped::Dict{Symbol, <:Dropped})
     inds = Any[]
     dims = Dimension[]
@@ -192,7 +192,7 @@ function _apply_selection(ga::GeoArray, bounded::Dict{Symbol, <:DimSelection},
     end
     data = ga.data[inds...]
     if isempty(dims) && !(data isa AbstractArray)
-        # Every axis collapsed: keep a 0-d array so the GeoArray stays well-formed.
+        # Every axis collapsed: keep a 0-d array so the TethysArray stays well-formed.
         data = fill(data)
     end
     return data, tuple(dims...)
@@ -205,7 +205,7 @@ end
 # ============================================================
 
 """
-    values_at(ds::GeoDataset, varnames::Vector{String}; kwargs...) -> Dict
+    values_at(ds::TethysDataset, varnames::Vector{String}; kwargs...) -> Dict
 
 Query values at specific coordinate points.
 
@@ -219,7 +219,7 @@ Query values at specific coordinate points.
 Dict mapping variable name to the queried value: a scalar when every selected
 dimension is dropped from that variable, an array otherwise.
 """
-function values_at(ds::GeoDataset, varnames::Vector{String}; kwargs...)
+function values_at(ds::TethysDataset, varnames::Vector{String}; kwargs...)
     isempty(kwargs) && error("values_at requires at least one coordinate keyword, " *
                              "for example lon = -64.0, lat = 44.0.")
 
@@ -249,21 +249,21 @@ end
 # ============================================================
 
 """
-    GeoIndex
+    TethysIndex
 
 Lightweight spatial/temporal index for fast subsetting.
 """
-struct GeoIndex
+struct TethysIndex
     coords::Dict{Symbol, Vector{Float64}}
     bbox::NamedTuple
 end
 
 """
-    build_index(ds::GeoDataset; spatial::Bool=true, temporal::Bool=true) -> GeoIndex
+    build_index(ds::TethysDataset; spatial::Bool=true, temporal::Bool=true) -> TethysIndex
 
 Build a coordinate index for fast spatial/temporal queries.
 """
-function build_index(ds::GeoDataset; spatial::Bool=true, temporal::Bool=true)
+function build_index(ds::TethysDataset; spatial::Bool=true, temporal::Bool=true)
     coords = Dict{Symbol, Vector{Float64}}()
     for dim in (:lon, :lat, :depth, :time)
         if haskey(ds.coords, dim)
@@ -271,7 +271,7 @@ function build_index(ds::GeoDataset; spatial::Bool=true, temporal::Bool=true)
         end
     end
     bbox = bounding_box(ds)
-    return GeoIndex(coords, bbox)
+    return TethysIndex(coords, bbox)
 end
 
 # ============================================================
@@ -279,12 +279,12 @@ end
 # ============================================================
 
 """
-    dimension_name(ga::GeoArray, axis::Int) -> Symbol
+    dimension_name(ga::TethysArray, axis::Int) -> Symbol
 
 Name of the dimension on `axis`, or `dim{axis}` when the array carries no dimension
 metadata. Never raises: a nameless axis still needs to name itself in error messages.
 """
-function dimension_name(ga::GeoArray, axis::Int)
+function dimension_name(ga::TethysArray, axis::Int)
     ga.dims === nothing && return Symbol("dim$axis")
     return ga.dims[axis].name
 end
@@ -320,7 +320,7 @@ function _union_sorted(vs::Vector{Float64}...)
 end
 
 """
-    join_datasets(dss::Vector{GeoDataset}; on::Vector{Symbol}, how::Symbol=:inner) -> GeoDataset
+    join_datasets(dss::Vector{TethysDataset}; on::Vector{Symbol}, how::Symbol=:inner) -> TethysDataset
 
 Join multiple datasets along shared coordinate dimensions.
 
@@ -338,9 +338,9 @@ being silently renamed with a suffix.
 - `how`: `:inner` (common coordinates only), `:outer` (all), `:left` (first's), `:right` (last's)
 
 # Returns
-Joined `GeoDataset`.
+Joined `TethysDataset`.
 """
-function join_datasets(dss::Vector{GeoDataset}; on::Vector{Symbol}, how::Symbol=:inner)
+function join_datasets(dss::Vector{TethysDataset}; on::Vector{Symbol}, how::Symbol=:inner)
     length(dss) >= 2 || error("join_datasets requires at least 2 datasets")
     how in (:inner, :outer, :left, :right) || error(
         "Unknown join type: $how (expected :inner, :outer, :left, or :right).")
@@ -384,8 +384,8 @@ function join_datasets(dss::Vector{GeoDataset}; on::Vector{Symbol}, how::Symbol=
             "inner join the datasets share no :$dim value.")
     end
 
-    all_vars = Dict{String, GeoArray}()
-    all_coords = Dict{Symbol, GeoArray}()
+    all_vars = Dict{String, TethysArray}()
+    all_coords = Dict{Symbol, TethysArray}()
     all_dims = Dict{Symbol, Dimension}()
 
     # Reference metadata for the joined dimensions comes from the first dataset that
@@ -394,7 +394,7 @@ function join_datasets(dss::Vector{GeoDataset}; on::Vector{Symbol}, how::Symbol=
         ref_ds = dss[findfirst(ds -> haskey(ds.coords, dim), dss)]
         ref = ref_ds.coords[dim]
         d = _with_new_coords(ref.dims[1], target[dim])
-        all_coords[dim] = GeoArray(target[dim], (d,), ref.crs, ref.attrs)
+        all_coords[dim] = TethysArray(target[dim], (d,), ref.crs, ref.attrs)
         all_dims[dim] = d
     end
 
@@ -415,7 +415,7 @@ function join_datasets(dss::Vector{GeoDataset}; on::Vector{Symbol}, how::Symbol=
     for (i, ds) in enumerate(dss)
         for (name, ga) in ds.variables
             data, dims = _gather_to_target(ga, target, on, ds)
-            all_vars[name] = GeoArray(data, dims, ga.crs, ga.attrs)
+            all_vars[name] = TethysArray(data, dims, ga.crs, ga.attrs)
         end
     end
 
@@ -425,12 +425,12 @@ function join_datasets(dss::Vector{GeoDataset}; on::Vector{Symbol}, how::Symbol=
     end
     attrs["joined_from"] = [ds.source for ds in dss]
 
-    return GeoDataset(all_vars, all_coords, all_dims, dss[1].crs, attrs, dss[1].backend,
+    return TethysDataset(all_vars, all_coords, all_dims, dss[1].crs, attrs, dss[1].backend,
                       join([ds.source for ds in dss], "+"))
 end
 
-function _gather_to_target(ga::GeoArray, target::Dict{Symbol, Vector{Float64}},
-                           on::Vector{Symbol}, source::GeoDataset)
+function _gather_to_target(ga::TethysArray, target::Dict{Symbol, Vector{Float64}},
+                           on::Vector{Symbol}, source::TethysDataset)
     inds = Any[]
     dims = Dimension[]
     gaps = Pair{Int, BitVector}[]
@@ -495,7 +495,7 @@ end
 # ============================================================
 
 """
-    regrid(ds::GeoDataset, target::GeoDataset; method::Symbol=:bilinear, vars::Vector{String}=String[]) -> GeoDataset
+    regrid(ds::TethysDataset, target::TethysDataset; method::Symbol=:bilinear, vars::Vector{String}=String[]) -> TethysDataset
 
 Regrid dataset to a target grid.
 
@@ -506,9 +506,9 @@ Regrid dataset to a target grid.
 - `vars`: Variables to regrid (empty = all data variables)
 
 # Returns
-Regridded `GeoDataset`.
+Regridded `TethysDataset`.
 """
-function regrid(ds::GeoDataset, target::GeoDataset; method::Symbol=:bilinear, vars::Vector{String}=String[])
+function regrid(ds::TethysDataset, target::TethysDataset; method::Symbol=:bilinear, vars::Vector{String}=String[])
     method in (:bilinear, :nearest) || throw(ArgumentError(
         "Unsupported regrid method $(repr(method)); choose :bilinear or :nearest."))
     isempty(vars) && (vars = collect(keys(ds.variables)))
@@ -531,7 +531,7 @@ function regrid(ds::GeoDataset, target::GeoDataset; method::Symbol=:bilinear, va
     target_projection = _dataset_projection(target)
     reprojecting = projection_signature(source_projection) != projection_signature(target_projection)
 
-    new_vars = Dict{String, GeoArray}()
+    new_vars = Dict{String, TethysArray}()
     for name in vars
         haskey(ds.variables, name) || throw(ArgumentError("Dataset has no variable $(repr(name))."))
         ga = ds.variables[name]
@@ -540,13 +540,13 @@ function regrid(ds::GeoDataset, target::GeoDataset; method::Symbol=:bilinear, va
                                       target_coords, method) :
             _regrid_array(ga, target_coords, method)
         new_dims = _build_dims_from_target(ga, target_coords, target.dims)
-        new_vars[name] = GeoArray(new_data, new_dims, target.crs, ga.attrs)
+        new_vars[name] = TethysArray(new_data, new_dims, target.crs, ga.attrs)
     end
 
-    return GeoDataset(new_vars, target.coords, target.dims, target.crs, ds.attrs, ds.backend, ds.source)
+    return TethysDataset(new_vars, target.coords, target.dims, target.crs, ds.attrs, ds.backend, ds.source)
 end
 
-function _dataset_projection(ds::GeoDataset)
+function _dataset_projection(ds::TethysDataset)
     crs = ds.crs
     if isempty(strip(crs.crs)) && (isnothing(crs.wkt) || isempty(strip(crs.wkt))) &&
        (isnothing(crs.proj4) || isempty(strip(crs.proj4)))
@@ -565,7 +565,7 @@ function _dataset_projection(ds::GeoDataset)
 end
 
 function _build_dims_from_target(
-    ga::GeoArray,
+    ga::TethysArray,
     target_coords::Dict{Symbol, Vector{Float64}},
     target_dims::Dict{Symbol, Dimension} = Dict{Symbol, Dimension}()
 )
@@ -594,7 +594,7 @@ function _build_dims_from_target(
     return tuple(new_dims...)
 end
 
-function _regrid_array(ga::GeoArray, target_coords::Dict{Symbol, Vector{Float64}}, method::Symbol)
+function _regrid_array(ga::TethysArray, target_coords::Dict{Symbol, Vector{Float64}}, method::Symbol)
     data = ga.data
     for (i, dim) in enumerate(ga.dims)
         canonical = standardize_dimension_name(dim.name)
@@ -646,23 +646,26 @@ function _regrid_array_between_crs(ga, source, target, source_projection,
     remaining_coords = Dict{Symbol, Vector{Float64}}(
         k => v for (k, v) in target_coords if k ∉ (:lon, :lat))
     isempty(remaining_coords) && return result
-    return _regrid_array(GeoArray(result, result_dims, ga.crs, ga.attrs), remaining_coords, method)
+    return _regrid_array(TethysArray(result, result_dims, ga.crs, ga.attrs), remaining_coords, method)
 end
 
 function _sample_rectilinear(field, xs, ys, x, y, method)
     issorted(xs) && issorted(ys) || throw(ArgumentError(
         "Source CRS axes must be monotonically ascending before regridding."))
+    (first(xs) <= x <= last(xs) && first(ys) <= y <= last(ys)) || throw(DomainError(
+        (x, y),
+        "Query point ($x, $y) is outside source grid bounds [$(first(xs)), $(last(xs))] x [$(first(ys)), $(last(ys))]."))
     if method === :nearest
         return field[findmin(abs.(xs .- x))[2], findmin(abs.(ys .- y))[2]]
     end
-    ix = clamp(searchsortedlast(xs, x), 1, max(length(xs) - 1, 1))
-    iy = clamp(searchsortedlast(ys, y), 1, max(length(ys) - 1, 1))
     length(xs) >= 2 && length(ys) >= 2 || throw(ArgumentError(
         "Bilinear CRS regridding requires at least two points on each source axis."))
+    ix = x == last(xs) ? length(xs) - 1 : searchsortedlast(xs, x)
+    iy = y == last(ys) ? length(ys) - 1 : searchsortedlast(ys, y)
     x0, x1 = xs[ix], xs[ix + 1]
     y0, y1 = ys[iy], ys[iy + 1]
-    fx = clamp((x - x0) / (x1 - x0), 0.0, 1.0)
-    fy = clamp((y - y0) / (y1 - y0), 0.0, 1.0)
+    fx = (x - x0) / (x1 - x0)
+    fy = (y - y0) / (y1 - y0)
     return (1 - fx) * (1 - fy) * field[ix, iy] +
            fx * (1 - fy) * field[ix + 1, iy] +
            (1 - fx) * fy * field[ix, iy + 1] +
@@ -725,7 +728,7 @@ end
 # ============================================================
 
 """
-    aggregate(ds::GeoDataset; dim::Symbol, func::Function) -> GeoDataset
+    aggregate(ds::TethysDataset; dim::Symbol, func::Function) -> TethysDataset
 
 Reduce every variable along `dim` and return a dataset with that dimension removed.
 
@@ -736,12 +739,12 @@ unchanged - aggregating it is not defined, and dropping it would lose data.
 The reduced dimension is removed from `variables`, `dims`, and `coords` together, and
 its reduction is recorded in `attrs["reduced"]` so the output remains self-describing.
 """
-function aggregate(ds::GeoDataset; dim::Symbol, func::Function)
+function aggregate(ds::TethysDataset; dim::Symbol, func::Function)
     haskey(ds.dims, dim) || error(
         "Cannot aggregate: dataset has no dimension :$dim. Dimensions: " *
         "$(sort(collect(keys(ds.dims)))).")
 
-    new_vars = Dict{String, GeoArray}()
+    new_vars = Dict{String, TethysArray}()
     for (name, ga) in ds.variables
         dim_idx = findfirst(d -> d.name == dim, ga.dims)
         if dim_idx === nothing
@@ -750,10 +753,10 @@ function aggregate(ds::GeoDataset; dim::Symbol, func::Function)
         end
         new_data = dropdims(func(ga.data; dims=dim_idx); dims=dim_idx)
         new_dims = Tuple(d for (i, d) in enumerate(ga.dims) if i != dim_idx)
-        new_vars[name] = GeoArray(new_data, new_dims, ga.crs, ga.attrs)
+        new_vars[name] = TethysArray(new_data, new_dims, ga.crs, ga.attrs)
     end
 
-    new_coords = Dict{Symbol, GeoArray}(k => v for (k, v) in ds.coords if k != dim)
+    new_coords = Dict{Symbol, TethysArray}(k => v for (k, v) in ds.coords if k != dim)
     new_dims = Dict{Symbol, Dimension}(k => v for (k, v) in ds.dims if k != dim)
 
     attrs = copy(ds.attrs)
@@ -761,7 +764,7 @@ function aggregate(ds::GeoDataset; dim::Symbol, func::Function)
     reduced[dim] = func
     attrs["reduced"] = reduced
 
-    return GeoDataset(new_vars, new_coords, new_dims, ds.crs, attrs, ds.backend, ds.source)
+    return TethysDataset(new_vars, new_coords, new_dims, ds.crs, attrs, ds.backend, ds.source)
 end
 
 # ============================================================
@@ -781,23 +784,23 @@ function dataset_stats(arr::AbstractArray)
 end
 
 """
-    variable_stats(ds::GeoDataset, varname::String) -> NamedTuple
+    variable_stats(ds::TethysDataset, varname::String) -> NamedTuple
 
 Stats for a single variable.
 """
-function variable_stats(ds::GeoDataset, varname::String)
+function variable_stats(ds::TethysDataset, varname::String)
     haskey(ds.variables, varname) || error("Unknown variable: $varname")
     return dataset_stats(ds.variables[varname].data)
 end
 
 """
-    dataset_summary(ds::GeoDataset) -> String
+    dataset_summary(ds::TethysDataset) -> String
 
 Human-readable summary of dataset.
 """
-function dataset_summary(ds::GeoDataset)
+function dataset_summary(ds::TethysDataset)
     lines = String[]
-    push!(lines, "GeoDataset: $(ds.source)")
+    push!(lines, "TethysDataset: $(ds.source)")
     push!(lines, "Backend: $(ds.backend)")
     push!(lines, "Dimensions:")
     for (dim, d) in ds.dims

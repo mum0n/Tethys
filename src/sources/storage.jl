@@ -18,9 +18,8 @@
 """
     storage_config() -> Dict{String, Any}
 
-The parsed assimilation-storage configuration, i.e. `default_storage.toml` beside this
-package. Returns an empty dict if the file is missing or unparseable, so the built-in
-defaults from `storage_option` apply.
+The parsed assimilation-storage configuration from `default_storage.toml` beside this
+package. Throws `ArgumentError` if the file is missing, unparseable, or lacks `[storage]`.
 """
 function storage_config()::Dict{String, Any}
     path = joinpath(@__DIR__, "..", "..", "default_storage.toml")
@@ -56,19 +55,19 @@ directory). Defaults to `../lakehouse/Tethys`, which from this package is the
 workspace's `projects/lakehouse/Tethys`.
 """
 function store_root()::String
+    path = storage_file_path()
+    isfile(path) || return lakehouse_dir("Tethys")
     cfg = storage_config()
-    haskey(cfg, "store_root") || throw(ArgumentError(
-        "Storage configuration is missing [storage].store_root. " *
-        "Set it in $(storage_file_path())."
-    ))
+    haskey(cfg, "store_root") || return lakehouse_dir("Tethys")
     root = String(cfg["store_root"])
     isempty(root) && throw(ArgumentError(
-        "[storage].store_root must not be empty in $(storage_file_path())."
+        "[storage].store_root must not be empty in $(path)."
     ))
+    lowercase(strip(root)) == "default" && return lakehouse_dir("Tethys")
     if isabspath(root)
         return root
     end
-    base = dirname(abspath(storage_file_path()))
+    base = dirname(abspath(path))
     return normpath(joinpath(base, root))
 end
 

@@ -5,9 +5,9 @@ High-level API: saving datasets.
 export save_dataset
 
 """
-    save_dataset(uri::AbstractString, data::GeoDataset; backend=nothing, overwrite=false, kwargs...) -> GeoDataset
+    save_dataset(uri::AbstractString, data::TethysDataset; backend=nothing, overwrite=false, kwargs...) -> TethysDataset
 
-Save a GeoDataset to a URI, auto-detecting the backend from the file extension or scheme
+Save a TethysDataset to a URI, auto-detecting the backend from the file extension or scheme
 when `backend` is not given.
 
 `overwrite=false` updates a destination that is already there, for the backends that can:
@@ -19,7 +19,7 @@ the destination in both cases.
 
 # Arguments
 - `uri`: Destination path or URI
-- `data`: GeoDataset to save
+- `data`: TethysDataset to save
 - `backend`: Backend name or instance
 - `overwrite`: Replace an existing destination instead of updating it
 - `kwargs`: Backend-specific options (`format`, ...)
@@ -31,7 +31,7 @@ save_dataset("output/temperature.nc", ds; backend=:ncdatasets)
 save_dataset("output/temperature.zarr", ds; overwrite=true)
 ```
 """
-function save_dataset(uri::AbstractString, data::GeoDataset;
+function save_dataset(uri::AbstractString, data::TethysDataset;
                       backend = nothing, overwrite::Bool = false, kwargs...)
     be = resolve_backend(backend, uri)
     path = strip_scheme(uri)
@@ -45,5 +45,5 @@ end
 
 Escape hatch for callers holding a backend already; `save_dataset` resolves one for you.
 """
-_save_with_backend(be::GeoBackend, uri::AbstractString, data::GeoDataset; kwargs...) =
+_save_with_backend(be::TethysBackend, uri::AbstractString, data::TethysDataset; kwargs...) =
     backend_write(be, strip_scheme(uri), data; kwargs...)

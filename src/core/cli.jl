@@ -30,6 +30,9 @@ function parse_cli_args(
         "actions" => Symbol[]
     )
 
+    builtin_flags = Set(["config", "output-dir", "output_dir", "overwrite", "help"])
+    allowed_set = isempty(allowed_flags) ? nothing : union(builtin_flags, Set(allowed_flags))
+
     for a in args
         s = strip(a)
         if s in ("--help", "-h")
@@ -41,15 +44,22 @@ function parse_cli_args(
         elseif s == "--overwrite"
             opts["overwrite"] = true
         elseif startswith(s, "--")
-            flag = s[3:end]
-            val = true
-            if occursin("=", flag)
-                parts = split(flag, '=', limit=2)
-                flag = parts[1]
-                val = parts[2]
+            raw_flag = String(s[3:end])
+            if occursin("=", raw_flag)
+                parts = split(raw_flag, '=', limit=2)
+                flag = String(parts[1])
+                val = String(parts[2])
+                if allowed_set !== nothing && !(flag in allowed_set)
+                    throw(ArgumentError("Unknown CLI flag: --$(flag)"))
+                end
+                opts[flag] = val
+            else
+                if allowed_set !== nothing && !(raw_flag in allowed_set)
+                    throw(ArgumentError("Unknown CLI flag: --$(raw_flag)"))
+                end
+                opts[raw_flag] = true
+                push!(opts["actions"], Symbol(raw_flag))
             end
-            opts[flag] = val
-            push!(opts["actions"], Symbol(flag))
         else
             # Positional action/segment argument
             push!(opts["actions"], Symbol(lowercase(s)))

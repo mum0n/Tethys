@@ -8,8 +8,8 @@ module Types
 using Base: @kwdef
 
 export DimensionType, DIM_SPATIAL, DIM_TEMPORAL, DIM_PARAMETRIC, DIM_GENERIC,
-       Dimension, CoordinateSystem, coordinate_system_attributes, GeoArray, GeoDataset,
-       GeoBackend, BackendCapabilities, is_cartesian
+       Dimension, CoordinateSystem, coordinate_system_attributes, TethysArray, TethysDataset,
+       TethysBackend, BackendCapabilities, is_cartesian
 
 """
     DimensionType
@@ -107,17 +107,17 @@ end
 is_cartesian(crs::CoordinateSystem) = isempty(crs.crs) && isnothing(crs.wkt) && isnothing(crs.proj4)
 
 """
-    GeoArray{T, N, A <: AbstractArray{T, N}}
+    TethysArray{T, N, A <: AbstractArray{T, N}}
 
 An n-dimensional array wrapper equipped with dimension and CRS metadata.
 """
-struct GeoArray{T, N, A <: AbstractArray{T, N}}
+struct TethysArray{T, N, A <: AbstractArray{T, N}} <: AbstractArray{T, N}
     data::A
     dims::NTuple{N, Dimension}
     crs::CoordinateSystem
     attrs::Dict{String, Any}
 
-    function GeoArray{T, N, A}(
+    function TethysArray{T, N, A}(
         data::A,
         dims::NTuple{N, Dimension},
         crs::CoordinateSystem,
@@ -133,7 +133,7 @@ function _string_attrs(attrs)
     return Dict{String, Any}(string(k) => v for (k, v) in pairs(attrs))
 end
 
-function GeoArray(
+function TethysArray(
     data::A;
     dims::Vector{Dimension} = Dimension[],
     crs::CoordinateSystem = CoordinateSystem(),
@@ -142,35 +142,35 @@ function GeoArray(
     if isempty(dims)
         dims = [Dimension(name = Symbol("dim$i"), size = size(data, i)) for i in 1:N]
     end
-    return GeoArray{T, N, A}(data, Tuple(dims), crs, _string_attrs(attrs))
+    return TethysArray{T, N, A}(data, Tuple(dims), crs, _string_attrs(attrs))
 end
 
-function GeoArray(
+function TethysArray(
     data::AbstractArray,
     dims::NTuple{N, Dimension},
     crs::CoordinateSystem,
     attrs = Dict{String, Any}()
 ) where {N}
     T = eltype(data)
-    return GeoArray{T, N, typeof(data)}(data, dims, crs, _string_attrs(attrs))
+    return TethysArray{T, N, typeof(data)}(data, dims, crs, _string_attrs(attrs))
 end
 
-Base.size(A::GeoArray) = size(A.data)
-Base.size(A::GeoArray, i::Int) = size(A.data, i)
-Base.ndims(A::GeoArray) = ndims(A.data)
-Base.eltype(A::GeoArray{T}) where {T} = T
-Base.length(A::GeoArray) = length(A.data)
-Base.getindex(A::GeoArray, inds...) = A.data[inds...]
-Base.setindex!(A::GeoArray, v, inds...) = (A.data[inds...] = v)
-Base.IndexStyle(::Type{<:GeoArray{T, N, A_}}) where {T, N, A_} = IndexStyle(A_)
-Base.similar(A::GeoArray, ::Type{T}, dims::Dims) where {T} = similar(A.data, T, dims)
+Base.size(A::TethysArray) = size(A.data)
+Base.size(A::TethysArray, i::Int) = size(A.data, i)
+Base.ndims(A::TethysArray) = ndims(A.data)
+Base.eltype(A::TethysArray{T}) where {T} = T
+Base.length(A::TethysArray) = length(A.data)
+Base.getindex(A::TethysArray, inds...) = A.data[inds...]
+Base.setindex!(A::TethysArray, v, inds...) = (A.data[inds...] = v)
+Base.IndexStyle(::Type{<:TethysArray{T, N, A_}}) where {T, N, A_} = IndexStyle(A_)
+Base.similar(A::TethysArray, ::Type{T}, dims::Dims) where {T} = similar(A.data, T, dims)
 
 """
-    GeoBackend
+    TethysBackend
 
 Abstract base type for storage backends (Zarr, NetCDF, GeoParquet).
 """
-abstract type GeoBackend end
+abstract type TethysBackend end
 
 """
     BackendCapabilities
@@ -190,22 +190,22 @@ Feature capability matrix of a storage backend.
 end
 
 """
-    GeoDataset
+    TethysDataset
 
-Unified collection of named `GeoArray` variables and shared coordinate dimensions.
+Unified collection of named `TethysArray` variables and shared coordinate dimensions.
 """
-struct GeoDataset
-    variables::Dict{String, GeoArray}
-    coords::Dict{Symbol, GeoArray}
+struct TethysDataset
+    variables::Dict{String, TethysArray}
+    coords::Dict{Symbol, TethysArray}
     dims::Dict{Symbol, Dimension}
     crs::CoordinateSystem
     attrs::Dict{String, Any}
     backend::Any
     source::String
 
-    function GeoDataset(
-        variables::Dict{String, GeoArray},
-        coords::Dict{Symbol, GeoArray},
+    function TethysDataset(
+        variables::Dict{String, TethysArray},
+        coords::Dict{Symbol, TethysArray},
         dims::Dict{Symbol, Dimension},
         crs::CoordinateSystem,
         attrs::Dict{String, Any},
@@ -216,23 +216,23 @@ struct GeoDataset
     end
 end
 
-function GeoDataset(;
-    variables::Dict = Dict{String, GeoArray}(),
-    coords::Dict = Dict{Symbol, GeoArray}(),
+function TethysDataset(;
+    variables::Dict = Dict{String, TethysArray}(),
+    coords::Dict = Dict{Symbol, TethysArray}(),
     dims::Dict{Symbol, Dimension} = Dict{Symbol, Dimension}(),
     crs::CoordinateSystem = CoordinateSystem(),
     attrs = Dict{String, Any}(),
     backend::Any = nothing,
     source::AbstractString = ""
 )
-    vars = Dict{String, GeoArray}(string(k) => v for (k, v) in variables)
-    coord_map = Dict{Symbol, GeoArray}(Symbol(k) => v for (k, v) in coords)
+    vars = Dict{String, TethysArray}(string(k) => v for (k, v) in variables)
+    coord_map = Dict{Symbol, TethysArray}(Symbol(k) => v for (k, v) in coords)
     dim_map = Dict{Symbol, Dimension}(Symbol(k) => v for (k, v) in dims)
     attr_map = _string_attrs(attrs)
-    return GeoDataset(vars, coord_map, dim_map, crs, attr_map, backend, String(source))
+    return TethysDataset(vars, coord_map, dim_map, crs, attr_map, backend, String(source))
 end
 
-function GeoDataset(
+function TethysDataset(
     variables::Dict,
     coords::Dict,
     dims::Dict,
@@ -241,14 +241,14 @@ function GeoDataset(
     backend::Any,
     source::AbstractString
 )
-    vars = Dict{String, GeoArray}(string(k) => v for (k, v) in variables)
-    coord_map = Dict{Symbol, GeoArray}(Symbol(k) => v for (k, v) in coords)
+    vars = Dict{String, TethysArray}(string(k) => v for (k, v) in variables)
+    coord_map = Dict{Symbol, TethysArray}(Symbol(k) => v for (k, v) in coords)
     dim_map = Dict{Symbol, Dimension}(Symbol(k) => v for (k, v) in dims)
     attr_map = _string_attrs(attrs)
-    return GeoDataset(vars, coord_map, dim_map, crs, attr_map, backend, String(source))
+    return TethysDataset(vars, coord_map, dim_map, crs, attr_map, backend, String(source))
 end
 
-function GeoDataset(
+function TethysDataset(
     variables::Dict,
     coords::Dict,
     dims::Dict;
@@ -257,37 +257,55 @@ function GeoDataset(
     backend::Any = nothing,
     source::AbstractString = ""
 )
-    return GeoDataset(variables, coords, dims, crs, attrs, backend, source)
+    return TethysDataset(variables, coords, dims, crs, attrs, backend, source)
 end
 
-Base.getproperty(ds::GeoDataset, name::Symbol) = begin
-    if hasfield(GeoDataset, name)
+Base.getproperty(ds::TethysDataset, name::Symbol) = begin
+    if hasfield(TethysDataset, name)
         getfield(ds, name)
     elseif haskey(ds.variables, string(name))
         ds.variables[string(name)]
     elseif haskey(ds.coords, name)
         ds.coords[name]
     else
-        error("Property $(name) not found in GeoDataset")
+        error("Property $(name) not found in TethysDataset")
     end
 end
 
-Base.propertynames(ds::GeoDataset, private::Bool = false) = begin
-    names = fieldnames(GeoDataset)
+Base.propertynames(ds::TethysDataset, private::Bool = false) = begin
+    names = fieldnames(TethysDataset)
     vars = collect(keys(ds.variables))
     coords = collect(keys(ds.coords))
     return (names..., vars..., coords...)
 end
 
-Base.hasproperty(ds::GeoDataset, name::Symbol) =
-    hasfield(GeoDataset, name) || haskey(ds.variables, string(name)) || haskey(ds.coords, name)
+Base.hasproperty(ds::TethysDataset, name::Symbol) =
+    hasfield(TethysDataset, name) || haskey(ds.variables, string(name)) || haskey(ds.coords, name)
 
-Base.getindex(ds::GeoDataset, var_name::String) = ds.variables[var_name]
-Base.haskey(ds::GeoDataset, var_name::String) = haskey(ds.variables, var_name)
-Base.keys(ds::GeoDataset) = (keys(ds.variables)..., keys(ds.coords)...)
-Base.values(ds::GeoDataset) = (values(ds.variables)..., values(ds.coords)...)
-Base.isempty(ds::GeoDataset) = isempty(ds.variables) && isempty(ds.coords)
-Base.iterate(ds::GeoDataset) = iterate(pairs(merge(ds.variables, ds.coords)))
-Base.iterate(ds::GeoDataset, state) = iterate(pairs(merge(ds.variables, ds.coords)), state)
+Base.getindex(ds::TethysDataset, name::AbstractString) = begin
+    key = String(name)
+    haskey(ds.variables, key) && return ds.variables[key]
+    sym = Symbol(key)
+    haskey(ds.coords, sym) && return ds.coords[sym]
+    throw(KeyError(name))
+end
+Base.getindex(ds::TethysDataset, name::Symbol) = begin
+    haskey(ds.coords, name) && return ds.coords[name]
+    key = String(name)
+    haskey(ds.variables, key) && return ds.variables[key]
+    throw(KeyError(name))
+end
+Base.haskey(ds::TethysDataset, name::AbstractString) =
+    haskey(ds.variables, String(name)) || haskey(ds.coords, Symbol(name))
+Base.haskey(ds::TethysDataset, name::Symbol) =
+    haskey(ds.coords, name) || haskey(ds.variables, String(name))
+Base.keys(ds::TethysDataset) = (collect(keys(ds.variables))..., (string(k) for k in keys(ds.coords))...)
+Base.values(ds::TethysDataset) = (values(ds.variables)..., values(ds.coords)...)
+Base.length(ds::TethysDataset) = length(ds.variables) + length(ds.coords)
+Base.isempty(ds::TethysDataset) = isempty(ds.variables) && isempty(ds.coords)
+_dataset_pairs(ds::TethysDataset) =
+    Iterators.flatten((pairs(ds.variables), (string(k) => v for (k, v) in pairs(ds.coords))))
+Base.iterate(ds::TethysDataset) = iterate(_dataset_pairs(ds))
+Base.iterate(ds::TethysDataset, state) = iterate(_dataset_pairs(ds), state)
 
 end # module Types

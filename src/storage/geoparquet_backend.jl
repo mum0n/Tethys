@@ -14,10 +14,11 @@ file it was given.
 """
 
 using GeoParquet
+using Parquet2
 using DataFrames
 using GeoInterface
 
-struct GeoParquetBackend <: GeoBackend end
+struct GeoParquetBackend <: TethysBackend end
 
 function _parquet_geometry_column(df::DataFrame)
     cols = try
@@ -25,9 +26,11 @@ function _parquet_geometry_column(df::DataFrame)
     catch
         Symbol[]
     end
-    isempty(cols) || return cols[1]
+    for col in cols
+        hasproperty(df, Symbol(col)) && return Symbol(col)
+    end
     for name in (:geometry, :geom, :wkb_geometry)
-        name in names(df) && return name
+        hasproperty(df, name) && return name
     end
     return nothing
 end
@@ -94,14 +97,19 @@ end
 function backend_open(backend::GeoParquetBackend, uri::AbstractString; kwargs...)
     path = strip_scheme(uri)
     isfile(path) || error("Cannot open GeoParquet file '$(uri)': file does not exist.")
-    df = GeoParquet.read(path)
+    pq = Parquet2.Dataset(path)
+    df = try
+        GeoParquet.is_valid(pq) ? GeoParquet.read(path) : DataFrame(pq; copycols = true)
+    finally
+        close(pq)
+    end
     n_points = nrow(df)
     n_points > 0 || error("Cannot open GeoParquet file '$(uri)': the table is empty.")
 
     crs = _geoparquet_coordinate_system(df)
     points_dim = Dimension(name = :points, size = n_points, coords = nothing)
     dims = Dict{Symbol, Dimension}(:points => points_dim)
-    coords = Dict{Symbol, GeoArray}()
+    coords = Dict{Symbol, TethysArray}()
 
     geom_col = _parquet_geometry_column(df)
     if geom_col !== nothing
@@ -112,17 +120,17 @@ function backend_open(backend::GeoParquetBackend, uri::AbstractString; kwargs...
                 d = Dimension(name = name, size = n_points, coords = vals, units = units,
                               dim_type = DIM_SPATIAL)
                 dims[name] = d
-                coords[name] = GeoArray(vals, (points_dim,), crs, Dict{String, Any}())
+                coords[name] = TethysArray(vals, (points_dim,), crs, Dict{String, Any}())
             end
         end
     end
 
-    vars = Dict{String, GeoArray}()
+    vars = Dict{String, TethysArray}()
     for col in names(df)
-        vars[col] = GeoArray(collect(df[!, col]), (points_dim,), crs, Dict{String, Any}())
+        vars[col] = TethysArray(collect(df[!, col]), (points_dim,), crs, Dict{String, Any}())
     end
 
-    return GeoDataset(vars, coords, dims, crs, Dict{String, Any}(), backend, path)
+    return TethysDataset(vars, coords, dims, crs, Dict{String, Any}(), backend, path)
 end
 
 """
@@ -135,7 +143,7 @@ backend_create(backend::GeoParquetBackend, uri::AbstractString,
                dims::Dict{Symbol, Dimension}; kwargs...) = backend
 
 function backend_write(backend::GeoParquetBackend, uri::AbstractString,
-                       ds::GeoDataset; kwargs...)
+                       ds::TethysDataset; kwargs...)
     path = strip_scheme(uri)
     if isfile(path) && !get(kwargs, :overwrite, false)
         error("GeoParquet file '$(uri)' exists. Pass overwrite=true to replace it.")
@@ -172,9 +180,9 @@ function backend_write(backend::GeoParquetBackend, uri::AbstractString,
 
     mkpath(dirname(path))
     if geom_name === nothing
-        GeoParquet.write(path, df, ())
+        Parquet2.writefile(path, df; compression_codec = :zstd)
     else
-        GeoParquet.write(path, df, (Symbol(geom_name),))
+        GeoParquet.write(path, df, (Symbol(geom_name),); compression_codec = :zstd)
     end
     return ds
 end
@@ -183,4 +191,4 @@ function backend_capabilities(backend::GeoParquetBackend)
     BackendCapabilities(read = true, write = true, lazy = false, chunked = false)
 end
 
-backend_close(backend::GeoParquetBackend, ds::GeoDataset; kwargs...) = nothing
+backend_close(backend::GeoParquetBackend, ds::TethysDataset; kwargs...) = nothing

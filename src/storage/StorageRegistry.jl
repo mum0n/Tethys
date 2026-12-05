@@ -18,7 +18,7 @@ function register_backend(name::Symbol, backend)
 end
 
 """
-    get_backend(name::Symbol) -> GeoBackend
+    get_backend(name::Symbol) -> TethysBackend
 
 Get a registered backend by name.
 """
@@ -57,11 +57,13 @@ function infer_backend(uri::AbstractString)
     startswith(u, "netcdf://") && return :ncdatasets
     endswith(u, ".parquet") && return :geoparquet
     startswith(u, "geoparquet://") && return :geoparquet
-    error("Cannot infer a backend from URI '$(uri)'. Expected .zarr, .nc, .nczarr or " *
-          ".parquet (or zarr://, netcdf://, nczarr://, geoparquet://), or pass an explicit " *
-          "backend= keyword.")
+    (endswith(u, ".arrow") || endswith(u, ".feather")) && return :arrow
+    (startswith(u, "arrow://") || startswith(u, "feather://")) && return :arrow
+    error("Cannot infer a backend from URI '$(uri)'. Expected .zarr, .nc, .nczarr, " *
+          ".parquet, .arrow or .feather (or zarr://, netcdf://, nczarr://, geoparquet://, " *
+          "arrow://), or pass an explicit backend= keyword.")
 end
 
 export register_backend, get_backend, list_backends, infer_backend
 
-end # module GeoDataRegistry
+end # module StorageRegistry

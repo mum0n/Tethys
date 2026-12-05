@@ -11,7 +11,7 @@ using DataFrames, Statistics
 # `projects/lakehouse/Tethys/raw` — so the medallion tiers live in the same shared registry
 # as the fetched products (see storage.jl). The package `data/` directory was the temporary
 # home before the workflow was complete.
-const RAW_DATA_DIR = joinpath(store_root(), "raw")
+raw_data_dir() = joinpath(store_root(), "raw")
 
 """
     BIODATA_RAW
@@ -41,7 +41,7 @@ function raw_path(key::Symbol)
     name = get(BIODATA_RAW, key) do
         error("Unknown raw source $(key). Available: $(sort(string.(collect(keys(BIODATA_RAW))))).")
     end
-    path = joinpath(RAW_DATA_DIR, name)
+    path = joinpath(raw_data_dir(), name)
     isfile(path) || error("Raw file missing from this package: $(path). " *
                           "It is tier-1 data and is expected to be shipped with Tethys.")
     return path
@@ -232,7 +232,7 @@ load_substrate_points() = raw_points(:substrate)
 """
     BenthicField
 
-One binned field destined for a `GeoDataset`: its name, its values, the count of
+One binned field destined for a `TethysDataset`: its name, its values, the count of
 underlying observations, and the layout it is stored in (`:lon_lat` or `:lon_lat_time`).
 
 Holding the layout on the field rather than inferring it from the array's rank is what lets
@@ -249,9 +249,9 @@ end
 
 """
     benthic_dataset(source_key, fields<:AbstractVector{BenthicField}, target_lon,
-                    target_lat; time, interpolated, notes) -> GeoDataset
+                    target_lat; time, interpolated, notes) -> TethysDataset
 
-Build a `GeoDataset` from one raw source's binned fields, carrying each field's observation
+Build a `TethysDataset` from one raw source's binned fields, carrying each field's observation
 count, the raw data's digest, and the interpolation flag as attributes, so the result is
 self-describing.
 
@@ -287,16 +287,16 @@ function benthic_dataset(
         error("Unknown benthic layout $(field.layout) for $(field.key). " *
               "Use :lon_lat or :lon_lat_time.")
 
-    vars = Dict{String, GeoArray}()
+    vars = Dict{String, TethysArray}()
     for field in fields
         numeric = map(f -> ismissing(f) ? NaN : Float64(f), field.field)
         dims = axes_of(field)
         size(numeric) == Tuple(d.size for d in dims) || error(
             "Field $(field.key) has shape $(size(numeric)) but layout $(field.layout) " *
             "implies $(Tuple(d.size for d in dims)).")
-        vars[string(field.key)] = GeoArray(numeric, dims, crs, Dict{String, Any}())
+        vars[string(field.key)] = TethysArray(numeric, dims, crs, Dict{String, Any}())
         vars[string(field.key, "_n")] =
-            GeoArray(convert(Array{Int32}, collect(field.count)), dims, crs,
+            TethysArray(convert(Array{Int32}, collect(field.count)), dims, crs,
                      Dict{String, Any}("units" => "observations averaged per cell",
                                        "for" => string(field.key)))
     end
@@ -311,7 +311,7 @@ function benthic_dataset(
         "fields" => sort!(collect(string.(keys(fields)))),
         "notes" => notes,
     )
-    return GeoDataset(vars, Dict{Symbol, GeoArray}(), dims_seen, crs, attrs, nothing,
+    return TethysDataset(vars, Dict{Symbol, TethysArray}(), dims_seen, crs, attrs, nothing,
                       raw_path(source_key))
 end
 
@@ -341,7 +341,7 @@ data existed was inside a fetcher's stack frame, so a gridding choice could not 
 without re-reading and re-filtering the raw file, and no one could see which observations a
 mean came from.
 """
-const INGESTED_DATA_DIR = joinpath(store_root(), "ingested")
+ingested_data_dir() = joinpath(store_root(), "ingested")
 
 """
     ingested_path(key::Symbol, tag::AbstractString = "") -> String
@@ -350,7 +350,7 @@ Path for an ingested point table. `tag` distinguishes subsets of the same source
 """
 function ingested_path(key::Symbol, tag::AbstractString = "")
     base = isempty(tag) ? string(key) : "$(key)_$(tag)"
-    return joinpath(INGESTED_DATA_DIR, "$(base).parquet")
+    return joinpath(ingested_data_dir(), "$(base).parquet")
 end
 
 """
@@ -377,7 +377,7 @@ function _write_point_table(path::AbstractString, rows::AbstractVector)
     for c in cols
         df[!, c] = [getproperty(r, c) for r in rows]
     end
-    GeoParquet.write(path, df, (:geometry,))
+    GeoParquet.write(path, df, (:geometry,); compression_codec = :zstd)
     return path
 end
 
@@ -390,7 +390,7 @@ function _write_point_table(path::AbstractString, df::DataFrame)
     for c in cols
         out[!, c] = df[!, c]
     end
-    GeoParquet.write(path, out, (:geometry,))
+    GeoParquet.write(path, out, (:geometry,); compression_codec = :zstd)
     return path
 end
 
@@ -403,7 +403,7 @@ rows as `NamedTuple`s keyed by column name.
 Longitude and latitude are recovered from the geometry column, so a row's fields are
 exactly the `columns` the writer was given. Reading through `load_dataset` on the same path is
 also possible and is what the GeoParquet backend does; this reader exists because the
-grinding step wants named tuples, not a `GeoDataset`.
+grinding step wants named tuples, not a `TethysDataset`.
 """
 function _read_point_table(path::AbstractString)
     isfile(path) || error("Ingested table missing: $(path). Ingest the source first.")
@@ -486,7 +486,7 @@ const DISCRETIZATION = Dict{Symbol, NamedTuple}(
 Where tier-2 outputs go: one GeoParquet per (dataset, variable, method), plus a
 JSON sidecar recording what was done.
 """
-const DISCRETIZED_DATA_DIR = joinpath(store_root(), "discretized")
+discretized_data_dir() = joinpath(store_root(), "discretized")
 
 """
     write_grid_table(path::AbstractString, lon, lat, field, counts) -> String
@@ -517,7 +517,7 @@ function write_grid_table(path::AbstractString, lon::AbstractVector, lat::Abstra
         push!(cnts, counts[i, j])
     end
     df = DataFrame(:geometry => geoms, :value => vals, :n => cnts)
-    GeoParquet.write(path, df, (:geometry,))
+    GeoParquet.write(path, df, (:geometry,); compression_codec = :zstd)
     return path
 end
 
@@ -528,7 +528,7 @@ Path for a tier-2 regular-grid table.
 """
 function discretized_path(key::Symbol, tag::AbstractString = "")
     base = isempty(tag) ? string(key) : "$(key)_$(tag)"
-    return joinpath(DISCRETIZED_DATA_DIR, "$(base).parquet")
+    return joinpath(discretized_data_dir(), "$(base).parquet")
 end
 
 """
@@ -712,7 +712,8 @@ function discretize(key::Symbol; lon_range::Tuple{Real, Real},
             push!(yrs, years[k])
         end
         GeoParquet.write(out, DataFrame(:geometry => geoms, :year => yrs,
-                                        :value => vals, :n => cnts), (:geometry,))
+                                        :value => vals, :n => cnts), (:geometry,);
+                         compression_codec = :zstd)
     end
 
     sidecar = replace(out, ".parquet" => ".provenance.json")
@@ -725,7 +726,7 @@ function discretize(key::Symbol; lon_range::Tuple{Real, Real},
         string(now()),
     )
     open(sidecar, "w") do io
-        JSON3.write(io, json_provenance_dict(prov))
+        JSON.json(io, json_provenance_dict(prov))
     end
     verbose && println("  $(key): $(report.n_read) -> $(report.n_kept) observations; " *
                        "wrote $(out) ($(n_lon)x$(n_lat)) and $(basename(sidecar))")
@@ -823,7 +824,7 @@ end
 """
     fetch_bottom_temperature(; lon_range, lat_range, resolution_deg = 1/12,
                               start_year = 1970, end_year = 2025,
-                              max_depth_m = nothing, output_path = nothing) -> GeoDataset
+                              max_depth_m = nothing, output_path = nothing) -> TethysDataset
 
 Bin the raw survey bottom temperature onto a regular `(lon, lat, year)` grid, together with
 the bottom depth `z` at which each observation was taken.
@@ -899,7 +900,7 @@ function fetch_bottom_temperature(;
                 "decision made elsewhere.",
     )
     output_path === nothing && return ds
-    save_dataset(output_path, ds)
+    save_dataset(output_path, ds; overwrite = true)
     verbose && println("  saved gridded product to $(output_path)")
     return ds
 end
@@ -928,7 +929,7 @@ end
 
 """
     fetch_substrate_grainsize(; lon_range, lat_range, resolution_deg = 1/12,
-                               output_path = nothing) -> GeoDataset
+                               output_path = nothing) -> TethysDataset
 
 Bin the raw substrate record onto a regular grid.
 
@@ -966,13 +967,45 @@ function fetch_substrate_grainsize(;
                 "and says so rather than passing for measurements.",
     )
     output_path === nothing && return ds
-    save_dataset(output_path, ds)
+    save_dataset(output_path, ds; overwrite = true)
     verbose && println("  saved gridded product to $(output_path)")
     return ds
 end
+function _fill_isolated_marine_voids!(field::Matrix{Float64}; elevation::Bool = true, passes::Int = 2)
+    nx, ny = size(field)
+    (nx < 3 || ny < 3) && return field
+    buf = copy(field)
+    for _ in 1:passes
+        changed = false
+        @inbounds for j in 2:(ny - 1), i in 2:(nx - 1)
+            isfinite(field[i, j]) && continue
+            s = 0.0
+            n_wet = 0
+            for jj in (j - 1):(j + 1), ii in (i - 1):(i + 1)
+                (ii == i && jj == j) && continue
+                v = field[ii, jj]
+                is_submerged = isfinite(v) && (elevation ? v < -2.0 : v > 2.0)
+                if is_submerged
+                    s += v
+                    n_wet += 1
+                end
+            end
+            if n_wet >= 5
+                buf[i, j] = s / n_wet
+                changed = true
+            else
+                buf[i, j] = field[i, j]
+            end
+        end
+        field .= buf
+        changed || break
+    end
+    return field
+end
+
 """
-    fetch_nwa_bathymetry(; lon_range, lat_range, resolution_deg = 1/12, elevation = true,
-                          output_path = nothing) -> GeoDataset
+    fetch_nwa_bathymetry(; lon_range, lat_range, resolution_deg = 1/60, elevation = true,
+                          output_path = nothing) -> TethysDataset
 
 Bin the 15-arc-second NWA soundings (`nwa.chs15sec_lon_lat_depth.xyz`) onto a regular grid.
 
@@ -991,7 +1024,7 @@ rather than averaging them into a bathymetry that came from nowhere.
 function fetch_nwa_bathymetry(;
     lon_range::Tuple{Real, Real},
     lat_range::Tuple{Real, Real},
-    resolution_deg::Real = 1.0 / 12.0,
+    resolution_deg::Real = 1.0 / 60.0,
     elevation::Bool = true,
     output_path::Union{Nothing, AbstractString} = nothing,
     verbose::Bool = true,
@@ -1017,6 +1050,7 @@ function fetch_nwa_bathymetry(;
     depth_field, depth_cnt = bin_points(points, lon, lat, value = :z)
     field = map(f -> ismissing(f) ? NaN : Float64(f), depth_field)
     field = elevation ? field : .-field
+    _fill_isolated_marine_voids!(field; elevation = elevation, passes = 2)
 
     filled = count(x -> x > 0, depth_cnt)
     verbose && println("  $(filled) of $(n_lon * n_lat) cells filled, " *
@@ -1037,13 +1071,14 @@ function fetch_nwa_bathymetry(;
                 "not interchangeable.",
     )
     output_path === nothing && return ds
-    save_dataset(output_path, ds)
+    save_dataset(output_path, ds; overwrite = true)
     verbose && println("  saved gridded product to $(output_path)")
     return ds
 end
 
-export BIODATA_RAW, RAW_DATA_DIR, raw_path, raw_data_digests, bin_points, BenthicField,
-    benthic_dataset, INGESTED_DATA_DIR, ingested_path, ingest_bottom_temperature,
+export BIODATA_RAW, raw_data_dir, raw_path, raw_data_digests, bin_points, BenthicField,
+    benthic_dataset, ingested_data_dir, ingested_path, discretized_data_dir, discretized_path,
+    ingest_bottom_temperature,
     ingest_substrate, ingest_nwa_bathymetry,
     load_bottom_temperature_points, load_substrate_points,
     fetch_bottom_temperature, fetch_substrate_grainsize, fetch_nwa_bathymetry

@@ -7,14 +7,6 @@ using NCDatasets
 using Random
 using Statistics
 
-# Optional NumericalEarth for ETOPO bathymetry
-const _has_numerical_earth = try
-    import NumericalEarth
-    true
-catch
-    false
-end
-
 """
     fetch_erddap_bathymetry(;
         dataset_id::AbstractString = "ETOPO_2022_v1_15s",
@@ -24,9 +16,9 @@ end
         output_path::AbstractString = joinpath("inputs", "bathymetry.zarr"),
         backend::Symbol = :zarr,
         verbose::Bool = true
-    ) -> GeoDataset
+    ) -> TethysDataset
 
-Fetch bathymetry from NOAA ERDDAP and save as a GeoDataset.
+Fetch bathymetry from NOAA ERDDAP and save as a TethysDataset.
 
 # Arguments
 - `dataset_id`: ERDDAP dataset ID (e.g., "ETOPO_2022_v1_15s", "etopo180", "srtm30plus")
@@ -38,7 +30,7 @@ Fetch bathymetry from NOAA ERDDAP and save as a GeoDataset.
 - `verbose`: Print progress messages
 
 # Returns
-GeoDataset with elevation, lon, lat coordinates.
+TethysDataset with elevation, lon, lat coordinates.
 """
 function fetch_erddap_bathymetry(;
     dataset_id::AbstractString = "ETOPO_2022_v1_15s",
@@ -82,60 +74,17 @@ function fetch_erddap_bathymetry(;
     # Scratch beside the destination on purpose: a large ERDDAP file must not land in the OS temp dir.
     scratch = joinpath(dirname(output_path), ".bathymetry-$(dataset_id).nc")
     download_to_path(url, scratch; verbose = verbose, retries = 2)
-    # Load the downloaded NetCDF and convert to GeoDataset
+    # Load the downloaded NetCDF and convert to TethysDataset
     ds = load_dataset(scratch; backend=:ncdatasets)
     # Save as Zarr (or other backend)
-    save_dataset(output_path, ds; backend=backend, overwrite = force)
+    save_dataset(output_path, ds; backend = backend, overwrite = true)
     rm(scratch, force=true)
     verbose && println("Saved bathymetry to $(output_path)")
     return ds
 end
 
 """
-    etopo_bathymetry_field(;
-        lon_range::Tuple{Real, Real} = (-71.0, -53.0),
-        lat_range::Tuple{Real, Real} = (40.0, 48.5),
-        resolution::Real = 600,
-        minimum_depth::Real = 0.0,
-        interpolation_passes::Integer = 1,
-        major_basins::Real = 1,
-            cache = true  # Bool
-    ) -> Matrix{Float64}
-
-Get regional bathymetry as a raw matrix from ETOPO2022 using NumericalEarth.jl.
-"""
-function etopo_bathymetry_field(;
-    lon_range::Tuple{Real, Real} = (-71.0, -53.0),
-    lat_range::Tuple{Real, Real} = (40.0, 48.5),
-    resolution::Real = 600,
-    minimum_depth::Real = 0.0,
-    interpolation_passes::Integer = 1,
-    major_basins::Real = 1,
-        cache = true  # Bool
-)
-    _has_numerical_earth || error("NumericalEarth.jl required for ETOPO bathymetry regridding. Add NumericalEarth to your environment.")
-    
-    resolution <= 0.0 && error("Resolution must be positive, got $(resolution) metres.")
-    raw_n_lon = round(Int, abs(lon_range[2] - lon_range[1]) * 111_320.0 * cosd(lat_mid) / resolution)
-    raw_n_lat = round(Int, abs(lat_range[2] - lat_range[1]) * 111_320.0 / resolution)
-    n_lon = max(16, min(raw_n_lon, 21600))
-    n_lat = max(16, min(raw_n_lat, 10800))
-    
-    scratch = NumericalEarth.LatitudeLongitudeGrid(
-        NumericalEarth.CPU(), Float32;
-        n_lon = n_lon, n_lat = n_lat,
-        lon_min = lon_range[1], lon_max = lon_range[2],
-        lat_min = lat_range[1], lat_max = lat_range[2]
-    )
-    
-    etopo = NumericalEarth.ETOPO()
-    bathy = NumericalEarth.regrid_bathymetry(etopo, scratch; major_basins = 1, interpolation_passes = 1)
-    
-    return Float64.(bathy)
-end
-
-"""
-    load_bathymetry(filepath::AbstractString; backend=nothing) -> GeoDataset
+    load_bathymetry(filepath::AbstractString; backend=nothing) -> TethysDataset
 
 Load bathymetry from a Tethys-compatible file (Zarr, NetCDF, GeoParquet, etc.),
 auto-detecting the backend from the file extension when not specified.
@@ -146,46 +95,19 @@ end
 
 
 """
-    save_bathymetry(ds::GeoDataset, filepath::AbstractString; backend=nothing) -> String
+    save_bathymetry(ds::TethysDataset, filepath::AbstractString; backend=nothing) -> String
 
-Save bathymetry GeoDataset to a file, auto-detecting the backend from the file extension
+Save bathymetry TethysDataset to a file, auto-detecting the backend from the file extension
 when not specified.
 """
-function save_bathymetry(ds::GeoDataset, filepath::AbstractString; backend = nothing)
+function save_bathymetry(ds::TethysDataset, filepath::AbstractString; backend = nothing)
     mkpath(dirname(filepath))
     save_dataset(filepath, ds; backend = backend)
     return filepath
 end
 
-
-function regrid_bathymetry_from_etopo(; lon_range::Tuple{Real, Real} = (-71.0, -53.0),
-    lat_range::Tuple{Real, Real} = (40.0, 48.5),
-    resolution::Real = 600,
-    minimum_depth::Real = 0.0,
-    interpolation_passes::Integer = 1,
-    major_basins::Real = 1,
-    cache::Bool = true,
-)
-    ds = etopo_bathymetry_field(; lon_range = lon_range, lat_range = lat_range,
-                                resolution = resolution, minimum_depth = minimum_depth,
-                                interpolation_passes = interpolation_passes,
-                                major_basins = major_basins, cache = cache)
-    lon_coords = Float64.(ds.axes[1])
-    lat_coords = Float64.(ds.axes[2])
-    elev = Float64.(ds.data)
-    bat = CoordinateSystem(crs = "EPSG:4326")
-    dims = (
-        Dimension(name = :lon, size = length(lon_coords), coords = lon_coords, units = "degrees_east", dim_type = DIM_SPATIAL),
-        Dimension(name = :lat, size = length(lat_coords), coords = lat_coords, units = "degrees_north", dim_type = DIM_SPATIAL)
-    )
-    vars = Dict(
-        "elevation" => GeoArray(elev, dims, bat, Dict{String, Any}("units" => "m")),
-    )
-    return GeoDataset(variables = vars, coords = Dict(), dims = Dict(dims...), crs = bat, attrs = Dict{String, Any}(), backend = nothing, source = "ETOPO2022")
-end
-
 """
-    _etopo_from_store_tile(; lon_range, lat_range, verbose) -> GeoDataset
+    _etopo_from_store_tile(; lon_range, lat_range, verbose) -> TethysDataset
 
 ETOPO read from the Tethys store — NumericalEarth's cached 15/60-arc-second relief tiles —
 subset to the domain and turned into a `(lon, lat)` `elevation` dataset. Reading the store's
@@ -272,9 +194,9 @@ function _etopo_from_store_tile(; lon_range::Tuple{Real, Real},
     d_lon = Dimension(name = :lon, size = length(lons), coords = lons, units = "degrees_east", dim_type = DIM_SPATIAL)
     d_lat = Dimension(name = :lat, size = length(lats), coords = lats, units = "degrees_north", dim_type = DIM_SPATIAL)
     elev = zsub   # already (lon, lat)
-    return GeoDataset(
-        variables = Dict("elevation" => GeoArray(elev, (d_lon, d_lat), bat, Dict{String, Any}("units" => "m"))),
-        coords = Dict{Symbol, GeoArray}(),
+    return TethysDataset(
+        variables = Dict("elevation" => TethysArray(elev, (d_lon, d_lat), bat, Dict{String, Any}("units" => "m"))),
+        coords = Dict{Symbol, TethysArray}(),
         dims = Dict(d_lon.name => d_lon, d_lat.name => d_lat),
         crs = bat,
         attrs = Dict{String, Any}("source" => "ETOPO2022 (store tile: $(basename(tile)))"),
@@ -283,7 +205,7 @@ function _etopo_from_store_tile(; lon_range::Tuple{Real, Real},
 end
 
 """
-    bathymetry(; source::Symbol = :etopo, lon_range, lat_range, tier = nothing) -> GeoDataset
+    bathymetry(; source::Symbol = :etopo, lon_range, lat_range, tier = nothing) -> TethysDataset
 
 Fetch or load bathymetry for a domain by named source.
 
@@ -510,9 +432,9 @@ end
                        output_path::Union{Nothing, AbstractString} = nothing,
                        force::Bool = false,
                        verbose::Bool = true,
-                       kwargs...) -> GeoDataset
+                       kwargs...) -> TethysDataset
 
-Bathymetry for a domain as a `GeoDataset`, by named source and range, with an optional
+Bathymetry for a domain as a `TethysDataset`, by named source and range, with an optional
 durable artefact.
 
 This is the run-path counterpart to `bathymetry`: the single place that answers "which
@@ -632,7 +554,7 @@ Same dispatch over sources as `bathymetry`, and the same rule that a caller name
 a range and a tier while which product that resolves to, what format it is stored in, and
 whether it is fetched or already cached are decided here. The difference is only the return
 shape: this returns the `(n_lon, n_lat)`-ordered arrays a numerical model consumes, rather
-than the `GeoDataset` an analysis layer would.
+than the `TethysDataset` an analysis layer would.
 
 `varname` is a preference rather than a guarantee -- `bathymetry_arrays` probes it first,
 then the accepted spellings, and errors listing what the dataset declares when it has none
@@ -666,9 +588,9 @@ function bathymetry_field(; source = nothing,
 end
 
 """
-    bathymetry_arrays(ds::GeoDataset; varname::AbstractString = "elevation") -> NamedTuple
+    bathymetry_arrays(ds::TethysDataset; varname::AbstractString = "elevation") -> NamedTuple
 
-Read `(elevation, lon, lat)` from an already-loaded bathymetry `GeoDataset`, guaranteeing
+Read `(elevation, lon, lat)` from an already-loaded bathymetry `TethysDataset`, guaranteeing
 `(n_lon, n_lat)` ordering and `Float64` throughout.
 
 This is the format-level part of reading bathymetry, and the reason it lives here rather
@@ -688,7 +610,7 @@ the same shape, so transposing from shape is how a silently mis-read stays invis
 A 1-D field is reshaped to a single column rather than refused, since a one-station
 transect is a legitimate bathymetry record.
 """
-function bathymetry_arrays(ds::GeoDataset; varname::AbstractString = "elevation")
+function bathymetry_arrays(ds::TethysDataset; varname::AbstractString = "elevation")
     probes = unique([varname, "elevation", "altitude", "z", "topo"])
     key = findfirst(p -> p in keys(ds.variables), probes)
     key === nothing && error(
@@ -718,3 +640,28 @@ const BATHYMETRY_SOURCES = Dict{Symbol, String}(
     :etopo => "ETOPO 2022, modelled global relief (failsafe, exists everywhere)",
     :nwa   => "measured Northwest Atlantic shelf soundings (higher resolution, different vertical datum)",
 )
+
+"""
+    load_bathymetry_grid(; lon_range, lat_range, source=nothing, varname="elevation") -> NamedTuple
+
+Resolve the preferred bathymetry source for `(lon_range, lat_range)`, load the
+dataset from the central lakehouse store, and extract orientation-verified
+`(elevation, lon, lat, source, dataset)`.
+"""
+function load_bathymetry_grid(;
+    lon_range::Tuple{Real, Real},
+    lat_range::Tuple{Real, Real},
+    source = nothing,
+    varname::AbstractString = "elevation"
+)
+    if source isa AbstractString && ispath(source)
+        ds = slice_dataset(load_bathymetry(source); lon = lon_range, lat = lat_range)
+        arrs = bathymetry_arrays(ds; varname = varname)
+        return (elevation = arrs.elevation, lon = arrs.lon, lat = arrs.lat,
+                source = String(source), dataset = ds)
+    end
+    resolved_src = preferred_bathymetry_source(; source = source, lon_range = lon_range, lat_range = lat_range)
+    ds = bathymetry_dataset(; source = resolved_src, lon_range = lon_range, lat_range = lat_range)
+    arrs = bathymetry_arrays(ds; varname = varname)
+    return (elevation = arrs.elevation, lon = arrs.lon, lat = arrs.lat, source = resolved_src, dataset = ds)
+end

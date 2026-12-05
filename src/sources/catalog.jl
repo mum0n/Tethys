@@ -19,7 +19,6 @@ using TOML
 using Interpolations
 using DataFrames
 using Downloads
-using TranscodingStreams
 using HTTP
 
 # ============================================================================
@@ -97,12 +96,12 @@ end
 # ============================================================================
 
 """
-    GeoDataCatalog
+    TethysDataCatalog
 
     Main catalog structure that holds all dataset entries and provides
     querying and management capabilities.
 """
-mutable struct GeoDataCatalog
+mutable struct TethysDataCatalog
     # Storage
     entries::Dict{UUID, DatasetEntry}
     key_index::Dict{Symbol, UUID}
@@ -123,7 +122,7 @@ mutable struct GeoDataCatalog
     created::DateTime                        # When catalog was created
     updated::DateTime                        # When catalog was last modified
 
-    function GeoDataCatalog(
+    function TethysDataCatalog(
         catalog_file::String = "";
         entries = Dict{UUID, DatasetEntry}(),
         key_index = Dict{Symbol, UUID}(),
@@ -205,11 +204,11 @@ function _toml_entry_order(entries)
 end
 
 """
-    _usage_log_path(catalog::GeoDataCatalog) -> String
+    _usage_log_path(catalog::TethysDataCatalog) -> String
 
 Path for append-only usage events beside the registry file: `<stem>.usage.jsonl`.
 """
-function _usage_log_path(catalog::GeoDataCatalog)
+function _usage_log_path(catalog::TethysDataCatalog)
     file = catalog.catalog_file
     isempty(file) && return ""
     dir = dirname(abspath(file))
@@ -218,7 +217,7 @@ function _usage_log_path(catalog::GeoDataCatalog)
 end
 
 function _append_usage_event(
-    catalog::GeoDataCatalog,
+    catalog::TethysDataCatalog,
     uuid::UUID,
     event::Symbol;
     bytes::Union{Nothing, Int} = nothing
@@ -237,18 +236,18 @@ function _append_usage_event(
 end
 
 """
-    load_catalog!(catalog::GeoDataCatalog, file::String) -> GeoDataCatalog
+    load_catalog!(catalog::TethysDataCatalog, file::String) -> TethysDataCatalog
 
 Load catalog entries from a TOML catalog file.
 
 # Inputs
-- `catalog`: Target `GeoDataCatalog` to populate.
+- `catalog`: Target `TethysDataCatalog` to populate.
 - `file`: Path to the TOML catalog file.
 
 # Outputs
-- The updated `GeoDataCatalog`.
+- The updated `TethysDataCatalog`.
 """
-function load_catalog!(catalog::GeoDataCatalog, file::String)
+function load_catalog!(catalog::TethysDataCatalog, file::String)
     if !isfile(file)
         throw(ArgumentError("Catalog file does not exist: $file"))
     end
@@ -292,15 +291,15 @@ function load_catalog!(catalog::GeoDataCatalog, file::String)
 end
 
 """
-    save_catalog(catalog::GeoDataCatalog, file::String = "") -> Nothing
+    save_catalog(catalog::TethysDataCatalog, file::String = "") -> Nothing
 
 Save catalog entries to a TOML catalog file atomically.
 
 # Inputs
-- `catalog`: `GeoDataCatalog` to serialize.
+- `catalog`: `TethysDataCatalog` to serialize.
 - `file`: Destination file path. If empty, uses `catalog.catalog_file`.
 """
-function save_catalog(catalog::GeoDataCatalog, file::String = "")
+function save_catalog(catalog::TethysDataCatalog, file::String = "")
     target_file = isempty(file) ? catalog.catalog_file : file
 
     if isempty(target_file)
@@ -498,11 +497,11 @@ const _DIM_TYPE_BY_NAME = Dict{String, DimensionType}(
 # ============================================================================
 
 """
-    _update_stats!(catalog::GeoDataCatalog)
+    _update_stats!(catalog::TethysDataCatalog)
 
     Recalculate cached statistics for the catalog.
 """
-function _update_stats!(catalog::GeoDataCatalog)
+function _update_stats!(catalog::TethysDataCatalog)
     active_count = 0
     total_size = UInt64(0)
     formats = Set{Symbol}()
@@ -532,11 +531,11 @@ function _update_stats!(catalog::GeoDataCatalog)
 end
 
 """
-    get_stats(catalog::GeoDataCatalog) -> CatalogStats
+    get_stats(catalog::TethysDataCatalog) -> CatalogStats
 
     Get current catalog statistics (recalculates if dirty).
 """
-function get_stats(catalog::GeoDataCatalog)
+function get_stats(catalog::TethysDataCatalog)
     if catalog.stats_dirty
         _update_stats!(catalog)
     end
@@ -548,12 +547,12 @@ end
 # ============================================================================
 
 """
-    register_dataset!(catalog::GeoDataCatalog, entry::DatasetEntry) -> UUID
+    register_dataset!(catalog::TethysDataCatalog, entry::DatasetEntry) -> UUID
 
     Register a new dataset entry in the catalog.
     Returns the UUID of the registered entry.
 """
-function register_dataset!(catalog::GeoDataCatalog, entry::DatasetEntry)::UUID
+function register_dataset!(catalog::TethysDataCatalog, entry::DatasetEntry)::UUID
     if catalog.readonly
         throw(ArgumentError("Catalog is read-only and cannot be modified"))
     end
@@ -601,7 +600,7 @@ function register_dataset!(catalog::GeoDataCatalog, entry::DatasetEntry)::UUID
     
     return entry.uuid
 end
-function unregister_dataset!(catalog::GeoDataCatalog, uuid::UUID)::Bool
+function unregister_dataset!(catalog::TethysDataCatalog, uuid::UUID)::Bool
     if catalog.readonly
         throw(ArgumentError("Catalog is read-only and cannot be modified"))
     end
@@ -638,7 +637,7 @@ function unregister_dataset!(catalog::GeoDataCatalog, uuid::UUID)::Bool
     
     return true
 end
-function update_dataset!(catalog::GeoDataCatalog, uuid::UUID, updates::Pair...)::DatasetEntry
+function update_dataset!(catalog::TethysDataCatalog, uuid::UUID, updates::Pair...)::DatasetEntry
     if catalog.readonly
         throw(ArgumentError("Catalog is read-only and cannot be modified"))
     end
@@ -709,7 +708,7 @@ function update_dataset!(catalog::GeoDataCatalog, uuid::UUID, updates::Pair...):
     return entry
 end
 
-function get_dataset(catalog::GeoDataCatalog, uuid::UUID)::DatasetEntry
+function get_dataset(catalog::TethysDataCatalog, uuid::UUID)::DatasetEntry
     if !haskey(catalog.entries, uuid)
         throw(ArgumentError("Dataset entry not found: $uuid"))
     end
@@ -717,12 +716,12 @@ function get_dataset(catalog::GeoDataCatalog, uuid::UUID)::DatasetEntry
 end
 
 """
-    get_dataset_by_key(catalog::GeoDataCatalog, key::Symbol) -> DatasetEntry
+    get_dataset_by_key(catalog::TethysDataCatalog, key::Symbol) -> DatasetEntry
 
     Get a dataset entry by its key.
     Throws ArgumentError if not found or multiple matches.
 """
-function get_dataset_by_key(catalog::GeoDataCatalog, key::Symbol)::DatasetEntry
+function get_dataset_by_key(catalog::TethysDataCatalog, key::Symbol)::DatasetEntry
     if !haskey(catalog.key_index, key)
         throw(ArgumentError("No dataset found with key: :$key"))
     end
@@ -736,12 +735,12 @@ function get_dataset_by_key(catalog::GeoDataCatalog, key::Symbol)::DatasetEntry
 end
 
 """
-    get_datasets_by_name(catalog::GeoDataCatalog, name::String)::Vector{DatasetEntry}
+    get_datasets_by_name(catalog::TethysDataCatalog, name::String)::Vector{DatasetEntry}
 
     Get all dataset entries matching a name (exact match).
     Returns empty vector if none found.
 """
-function get_datasets_by_name(catalog::GeoDataCatalog, name::String)::Vector{DatasetEntry}
+function get_datasets_by_name(catalog::TethysDataCatalog, name::String)::Vector{DatasetEntry}
     if !haskey(catalog.name_index, name)
         return DatasetEntry[]
     end
@@ -757,7 +756,7 @@ function get_datasets_by_name(catalog::GeoDataCatalog, name::String)::Vector{Dat
 end
 
 """
-    find_datasets(catalog::GeoDataCatalog; 
+    find_datasets(catalog::TethysDataCatalog; 
                   name::Union{Nothing, String} = nothing,
                   key::Union{Nothing, Symbol} = nothing,
                   variables::Union{Nothing, Vector{String}} = nothing,
@@ -775,7 +774,7 @@ end
     Find datasets matching various criteria.
     Returns vector of matching entries, sorted by priority (descending) then name.
 """
-function find_datasets(catalog::GeoDataCatalog; 
+function find_datasets(catalog::TethysDataCatalog; 
                        name::Union{Nothing, String} = nothing,
                        key::Union{Nothing, Symbol} = nothing,
                        variables::Union{Nothing, Vector{String}} = nothing,
@@ -887,13 +886,13 @@ function find_datasets(catalog::GeoDataCatalog;
 end
 
 """
-    get_best_dataset(catalog::GeoDataCatalog; kwargs...) -> DatasetEntry
+    get_best_dataset(catalog::TethysDataCatalog; kwargs...) -> DatasetEntry
 
     Get the single best matching dataset based on criteria.
     Throws ArgumentError if none found or multiple equally good matches.
     Returns the highest priority match.
 """
-function get_best_dataset(catalog::GeoDataCatalog; kwargs...)::DatasetEntry
+function get_best_dataset(catalog::TethysDataCatalog; kwargs...)::DatasetEntry
     matches = find_datasets(catalog; kwargs...)
     
     if isempty(matches)
@@ -917,12 +916,12 @@ end
 # ============================================================================
 
 """
-    access_dataset!(catalog::GeoDataCatalog, uuid::UUID) -> DatasetEntry
+    access_dataset!(catalog::TethysDataCatalog, uuid::UUID) -> DatasetEntry
 
     Record that a dataset has been accessed, updating usage statistics.
     Returns the dataset entry.
 """
-function access_dataset!(catalog::GeoDataCatalog, uuid::UUID)::DatasetEntry
+function access_dataset!(catalog::TethysDataCatalog, uuid::UUID)::DatasetEntry
     if !haskey(catalog.entries, uuid)
         throw(ArgumentError("Dataset entry not found: $uuid"))
     end
@@ -942,12 +941,12 @@ function access_dataset!(catalog::GeoDataCatalog, uuid::UUID)::DatasetEntry
 end
 
 """
-    record_download!(catalog::GeoDataCatalog, uuid::UUID, bytes_downloaded::UInt64) -> DatasetEntry
+    record_download!(catalog::TethysDataCatalog, uuid::UUID, bytes_downloaded::UInt64) -> DatasetEntry
 
     Record that data was downloaded for a dataset, updating storage statistics.
     Returns the dataset entry.
 """
-function record_download!(catalog::GeoDataCatalog, uuid::UUID, bytes_downloaded::UInt64)::DatasetEntry
+function record_download!(catalog::TethysDataCatalog, uuid::UUID, bytes_downloaded::UInt64)::DatasetEntry
     if !haskey(catalog.entries, uuid)
         throw(ArgumentError("Dataset entry not found: $uuid"))
     end
@@ -970,12 +969,12 @@ end
 # ============================================================================
 
 """
-    export_catalog_to_csv(catalog::GeoDataCatalog, file::String)
+    export_catalog_to_csv(catalog::TethysDataCatalog, file::String)
 
 Export catalog entries to a CSV file for external analysis.
 Uses `writedlm` (no CSV.jl dependency).
 """
-function export_catalog_to_csv(catalog::GeoDataCatalog, file::String)
+function export_catalog_to_csv(catalog::TethysDataCatalog, file::String)
     open(file, "w") do io
         # Write header
         header = [
@@ -1026,12 +1025,12 @@ end
 # ============================================================================
 
 """
-    publish_dataset!(catalog::GeoDataCatalog, entry::DatasetEntry; save_now::Bool = true) -> UUID
-    publish_dataset!(catalog::GeoDataCatalog, location::String; kwargs...) -> UUID
+    publish_dataset!(catalog::TethysDataCatalog, entry::DatasetEntry; save_now::Bool = true) -> UUID
+    publish_dataset!(catalog::TethysDataCatalog, location::String; kwargs...) -> UUID
 
 Publish and index a dataset into the Tethys lakehouse repository.
 """
-function publish_dataset!(catalog::GeoDataCatalog, entry::DatasetEntry; save_now::Bool = true)::UUID
+function publish_dataset!(catalog::TethysDataCatalog, entry::DatasetEntry; save_now::Bool = true)::UUID
     uuid = register_dataset!(catalog, entry)
     if save_now && !catalog.auto_save && !isempty(catalog.catalog_file)
         save_catalog(catalog)
@@ -1040,7 +1039,7 @@ function publish_dataset!(catalog::GeoDataCatalog, entry::DatasetEntry; save_now
 end
 
 function publish_dataset!(
-    catalog::GeoDataCatalog,
+    catalog::TethysDataCatalog,
     location::String;
     key::Symbol,
     name::String,
@@ -1074,11 +1073,11 @@ function publish_dataset!(
 end
 
 """
-    fetch_catalog_dataset(catalog::GeoDataCatalog, key::Symbol) -> DatasetEntry
+    fetch_catalog_dataset(catalog::TethysDataCatalog, key::Symbol) -> DatasetEntry
 
 Fetch a registered dataset entry by key, recording the access count.
 """
-function fetch_catalog_dataset(catalog::GeoDataCatalog, key::Symbol)::DatasetEntry
+function fetch_catalog_dataset(catalog::TethysDataCatalog, key::Symbol)::DatasetEntry
     entry = get_dataset_by_key(catalog, key)
     access_dataset!(catalog, entry.uuid)
     return entry
@@ -1123,16 +1122,16 @@ end
     The catalog is created on first access, so merely loading this package
     does not bind to ~/.geodata or trigger any I/O.
 """
-const GlobalCatalog = Ref{Union{Nothing, GeoDataCatalog}}(nothing)
+const GlobalCatalog = Ref{Union{Nothing, TethysDataCatalog}}(nothing)
 
 """
-    get_global_catalog() -> GeoDataCatalog
+    get_global_catalog() -> TethysDataCatalog
 
 Get the global catalog instance, initializing it lazily on first access.
 """
 function get_global_catalog()
     if GlobalCatalog[] === nothing
-        GlobalCatalog[] = GeoDataCatalog(default_catalog_path())
+        GlobalCatalog[] = TethysDataCatalog(default_catalog_path())
     end
     return GlobalCatalog[]
 end
@@ -1143,7 +1142,7 @@ end
 Initialize the global catalog with optional file and parameters.
 """
 function init_global_catalog!(catalog_file::String=""; kwargs...)
-    GlobalCatalog[] = GeoDataCatalog(isempty(catalog_file) ? default_catalog_path() : catalog_file; kwargs...)
+    GlobalCatalog[] = TethysDataCatalog(isempty(catalog_file) ? default_catalog_path() : catalog_file; kwargs...)
     return GlobalCatalog[]
 end
 
@@ -1151,7 +1150,7 @@ end
 # Export Public Interface
 # ============================================================================
 
-export GeoDataCatalog,
+export TethysDataCatalog,
        DatasetEntry,
        CatalogStats,
        

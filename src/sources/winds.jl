@@ -4,7 +4,7 @@
 # ==============================================================================
 using Downloads
 using HTTP
-using JSON3
+using JSON
 using Statistics
 using LinearAlgebra
 using Dates
@@ -17,9 +17,9 @@ using Dates
         output_path::AbstractString = joinpath("inputs", "wind.zarr"),
         backend::Symbol = :zarr,
         verbose::Bool = true
-    ) -> GeoDataset
+    ) -> TethysDataset
 
-Fetch ERA5 surface winds from Open-Meteo and save as GeoDataset.
+Fetch ERA5 surface winds from Open-Meteo and save as TethysDataset.
 
 # Arguments
 - `lon_range`: Longitude bounds (min, max)
@@ -30,65 +30,63 @@ Fetch ERA5 surface winds from Open-Meteo and save as GeoDataset.
 - `verbose`: Print progress messages
 
 # Returns
-GeoDataset with tau_x, tau_y, and optional bulk flux variables.
+TethysDataset with tau_x, tau_y, and optional bulk flux variables.
 """
-function fetch_open_meteo_winds(;
+function _wind_cache_valid(
+    filepath::AbstractString,
     lon_range::Tuple{Real, Real},
     lat_range::Tuple{Real, Real},
-    time_iso::AbstractString = "2023-06-01T00:00:00Z",
-    end_time_iso::AbstractString = time_iso,
-    output_path::AbstractString = joinpath("inputs", "wind.zarr"),
-    # Backend follows the path's extension, not a fixed `:zarr`. A caller that names a `.nc`
-    # destination gets NetCDF; `nothing` lets `save_dataset`/`load_dataset` infer it. Defaulting to
-    # `:zarr` regardless wrote a Zarr store to a `.nc` path, which a later NetCDF read then
-    # opened as a directory and failed with "Permission denied".
+    time_iso::AbstractString,
+    end_time_iso::AbstractString;
     backend = nothing,
-    force::Bool = false,
-    verbose::Bool = true
-)
-    if !force && is_cached(output_path)
-        verbose && println("Using cached wind forcing at $(output_path)")
-        return load_dataset(output_path; backend = backend)
+    want_gridded::Bool = false
+)::Bool
+    is_cached(filepath) || return false
+    try
+        ds = load_dataset(filepath; backend = backend)
+        lons, _ = axis(ds, :lon)
+        lats, _ = axis(ds, :lat)
+        times, _ = axis(ds, :time)
+        (isempty(lons) || isempty(lats) || isempty(times)) && return false
+        tol = 0.15
+        minimum(lons) <= Float64(lon_range[1]) + tol || return false
+        maximum(lons) >= Float64(lon_range[2]) - tol || return false
+        minimum(lats) <= Float64(lat_range[1]) + tol || return false
+        maximum(lats) >= Float64(lat_range[2]) - tol || return false
+        if want_gridded && get(ds.attrs, "source", "") == "Open-Meteo ERA5 (single point)"
+            return false
+        end
+        d0 = Date(split(strip(time_iso), "T")[1])
+        d1 = Date(split(strip(end_time_iso), "T")[1])
+        expected_h = max(1, (Dates.value(d1 - d0) + 1) * 24)
+        length(times) >= expected_h - 24 || return false
+        return true
+    catch
+        return false
     end
+end
 
-    mkpath(dirname(output_path))
-    date_str = split(time_iso, "T")[1]
-    end_date_str = split(end_time_iso, "T")[1]
-    clat = 0.5 * (lat_range[1] + lat_range[2])
-    clon = 0.5 * (lon_range[1] + lon_range[2])
-
-    # Build Open-Meteo API URL
-    url = "https://archive-api.open-meteo.com/v1/archive?" *
-          "latitude=$(clat)&longitude=$(clon)&start_date=$(date_str)&" *
-          "end_date=$(end_date_str)&" *
-          "hourly=wind_speed_10m,wind_direction_10m,temperature_2m,surface_pressure," *
-          "relative_humidity_2m,cloud_cover,shortwave_radiation&" *
-          "wind_speed_unit=ms"
-
-    verbose && println("Requesting Open-Meteo ERA5 reanalysis winds for $(date_str) to $(end_date_str)...")
-    # One downloader for the whole package: project-local scratch, .part -> atomic move,
-    # retries, and a final error that names the URL.
-    scratch = joinpath(dirname(output_path), ".open-meteo-$(date_str).json")
-    download_to_path(url, scratch; verbose = verbose, retries = 2)
-    json_str = read(scratch, String)
-    rm(scratch, force = true)
-
-    # JSON3, not a regex scanner. The regexes could not survive a `null` in the payload
-    # (`parse(Float64, "null")` fails with a message that names the wrong problem), and they
-    # matched the first array in the document rather than the hourly block requested.
-    hourly = JSON3.read(json_str)["hourly"]
-
-    """One hourly field as a Vector{Float64}, `nothing` when absent, NaN where null."""
+function _parse_open_meteo_hourly_block(hourly::AbstractDict)
     function hourly_vector(name)
         raw = get(hourly, name, nothing)
         raw === nothing && return nothing
-        vals = Float64[]
-        for v in raw
-            if v isa Number && isfinite(Float64(v))
-                push!(vals, Float64(v))
-            else
-                push!(vals, NaN)   # a null hour is a gap, not a zero
+        vals = Vector{Float64}(undef, length(raw))
+        for (idx, v) in enumerate(raw)
+            vals[idx] = (v isa Number && isfinite(Float64(v))) ? Float64(v) : NaN
+        end
+        # Fill isolated missing hours with nearest valid neighbor so a single null hour
+        # in multi-year ERA5 archives does not poison spatial interpolation.
+        last_v = NaN
+        for idx in eachindex(vals)
+            if isfinite(vals[idx])
+                last_v = vals[idx]
+            elseif isfinite(last_v)
+                vals[idx] = last_v
             end
+        end
+        first_i = findfirst(isfinite, vals)
+        if first_i !== nothing && first_i > 1
+            vals[1:(first_i - 1)] .= vals[first_i]
         end
         return vals
     end
@@ -97,97 +95,226 @@ function fetch_open_meteo_winds(;
     speeds = hourly_vector("wind_speed_10m")
     dirs = hourly_vector("wind_direction_10m")
     (isnothing(speeds) || isempty(speeds) || isnothing(dirs) || isempty(dirs)) &&
-        error("Open-Meteo returned no wind fields for $(date_str).")
+        error("Open-Meteo returned empty wind_speed_10m or wind_direction_10m.")
     length(times_raw) == length(speeds) == length(dirs) ||
-        error("Open-Meteo returned mismatched array lengths: time $(length(times_raw)), " *
-              "wind speed $(length(speeds)), wind direction $(length(dirs)).")
-    nt = length(times_raw)
-
-    # Surface state for bulk heat flux
-    hourly_of = hourly_vector
-    air_t   = hourly_of("temperature_2m")
-    sfc_p   = hourly_of("surface_pressure")
-    rel_hum = hourly_of("relative_humidity_2m")
-    cloud   = hourly_of("cloud_cover")
-    sw_down = hourly_of("shortwave_radiation")
-    have_flux = !(isnothing(air_t) || isnothing(sfc_p) || isnothing(rel_hum) ||
-                  isnothing(cloud) || isnothing(sw_down))
-
-    # The Open-Meteo archive API returns ONE point time series per request, so the spatial
-    # field is that single series replicated over the requested box. That is a boundary
-    # condition ("everywhere in the domain the wind is the forcing at this point"), not a
-    # resolved wind field, and it is labelled as such in the dataset's attributes so no
-    # downstream use can mistake it for gridded reanalysis.
-    n_lon, n_lat = 50, 50
-    lon_coords = range(lon_range[1], lon_range[2], length = n_lon)
-    lat_coords = range(lat_range[1], lat_range[2], length = n_lat)
-    time_secs  = collect(range(0.0, step = 3600.0, length = nt))
-
-    wind_attrs = Dict{String, Any}(
-        "source" => "Open-Meteo ERA5 (single point)",
-        "spatial_representative_point" => [clon, clat],
-        "spatial_detail" => "point time series replicated over the requested domain",
-        "requested_domain" => [lon_range..., lat_range...],
-        "date" => date_str,
+        error("Open-Meteo returned mismatched array lengths.")
+    return (
+        times = times_raw,
+        speeds = speeds,
+        dirs = dirs,
+        air_t = hourly_vector("temperature_2m"),
+        sfc_p = hourly_vector("surface_pressure"),
+        rel_hum = hourly_vector("relative_humidity_2m"),
+        cloud = hourly_vector("cloud_cover"),
+        sw_down = hourly_vector("shortwave_radiation"),
     )
+end
 
-    # Convert wind to stress
-    u10_hourly = [-speeds[t] * sind(dirs[t]) for t in 1:nt]
-    v10_hourly = [-speeds[t] * cosd(dirs[t]) for t in 1:nt]
+function fetch_open_meteo_winds(;
+    lon_range::Tuple{Real, Real},
+    lat_range::Tuple{Real, Real},
+    time_iso::AbstractString = "2023-06-01T00:00:00Z",
+    end_time_iso::AbstractString = time_iso,
+    output_path::AbstractString = joinpath("inputs", "wind.zarr"),
+    backend = nothing,
+    force::Bool = false,
+    verbose::Bool = true
+)
+    span_lon = abs(Float64(lon_range[2]) - Float64(lon_range[1]))
+    span_lat = abs(Float64(lat_range[2]) - Float64(lat_range[1]))
+    use_grid_fetch = span_lon > 1.0 && span_lat > 1.0
 
-    tau_x_3d = Array{Float64}(undef, n_lon, n_lat, nt)
-    tau_y_3d = Array{Float64}(undef, n_lon, n_lat, nt)
+    if !force && _wind_cache_valid(
+        output_path, lon_range, lat_range, time_iso, end_time_iso;
+        backend = backend, want_gridded = use_grid_fetch
+    )
+        verbose && println("Using cached wind forcing at $(output_path)")
+        return load_dataset(output_path; backend = backend)
+    end
 
-    for t in 1:nt
-        tx, ty = wind_speed_to_kinematic_stress(u10_hourly[t], v10_hourly[t])
-        for i in 1:n_lon, j in 1:n_lat
-            tau_x_3d[i, j, t] = tx
-            tau_y_3d[i, j, t] = ty
+    mkpath(dirname(output_path))
+    date_str = split(time_iso, "T")[1]
+    end_date_str = split(end_time_iso, "T")[1]
+
+    nx_q = use_grid_fetch ? 4 : 1
+    ny_q = use_grid_fetch ? 3 : 1
+    q_lons = nx_q == 1 ? [0.5 * (Float64(lon_range[1]) + Float64(lon_range[2]))] :
+             collect(range(Float64(lon_range[1]), Float64(lon_range[2]); length = nx_q))
+    q_lats = ny_q == 1 ? [0.5 * (Float64(lat_range[1]) + Float64(lat_range[2]))] :
+             collect(range(Float64(lat_range[1]), Float64(lat_range[2]); length = ny_q))
+
+    pts = [(lo, la) for la in q_lats for lo in q_lons]
+    n_pts = length(pts)
+    batch_sz = 4
+    parsed_pts = Vector{Any}(undef, n_pts)
+
+    verbose && println(
+        "Requesting Open-Meteo ERA5 reanalysis ($(nx_q)x$(ny_q) spatial lattice) " *
+        "for $(date_str) to $(end_date_str)..."
+    )
+    for b_start in 1:batch_sz:n_pts
+        b_end = min(b_start + batch_sz - 1, n_pts)
+        lat_csv = join([round(pts[idx][2]; digits = 4) for idx in b_start:b_end], ",")
+        lon_csv = join([round(pts[idx][1]; digits = 4) for idx in b_start:b_end], ",")
+        url = "https://archive-api.open-meteo.com/v1/archive?" *
+              "latitude=$(lat_csv)&longitude=$(lon_csv)&start_date=$(date_str)&" *
+              "end_date=$(end_date_str)&" *
+              "hourly=wind_speed_10m,wind_direction_10m,temperature_2m,surface_pressure," *
+              "relative_humidity_2m,cloud_cover,shortwave_radiation&" *
+              "wind_speed_unit=ms"
+        scratch = joinpath(dirname(output_path), ".open-meteo-$(date_str)-$(b_start).json")
+        download_to_path(url, scratch; verbose = verbose, retries = 3)
+        payload = JSON.parse(read(scratch, String))
+        rm(scratch, force = true)
+        if payload isa AbstractVector
+            length(payload) == (b_end - b_start + 1) ||
+                error("Open-Meteo returned $(length(payload)) nodes, expected $(b_end - b_start + 1).")
+            for (offset, item) in enumerate(payload)
+                parsed_pts[b_start + offset - 1] = _parse_open_meteo_hourly_block(item["hourly"])
+            end
+        else
+            (b_end == b_start) || error("Open-Meteo returned a scalar object for a multi-point request.")
+            parsed_pts[b_start] = _parse_open_meteo_hourly_block(payload["hourly"])
         end
     end
 
-    # Create GeoDataset
-    lon_dim = Dimension(name=:lon, size=n_lon, coords=collect(lon_coords), units="degrees_east")
-    lat_dim = Dimension(name=:lat, size=n_lat, coords=collect(lat_coords), units="degrees_north")
+    nt = length(parsed_pts[1].times)
+    all(p -> length(p.times) == nt, parsed_pts) ||
+        error("Open-Meteo spatial lattice nodes returned inconsistent time lengths.")
+
+    have_flux = all(
+        p -> !(isnothing(p.air_t) || isnothing(p.sfc_p) || isnothing(p.rel_hum) ||
+               isnothing(p.cloud) || isnothing(p.sw_down)),
+        parsed_pts
+    )
+
+    n_lon, n_lat = use_grid_fetch ? (16, 12) : (4, 4)
+    lon_coords = collect(range(Float64(lon_range[1]), Float64(lon_range[2]); length = n_lon))
+    lat_coords = collect(range(Float64(lat_range[1]), Float64(lat_range[2]); length = n_lat))
+    time_secs  = collect(range(0.0, step = 3600.0, length = nt))
+
+    # Precompute bilinear interpolation brackets from (nx_q, ny_q) lattice onto (n_lon, n_lat)
+    ix0 = Vector{Int}(undef, n_lon)
+    ix1 = Vector{Int}(undef, n_lon)
+    wx  = Vector{Float64}(undef, n_lon)
+    for i in 1:n_lon
+        if nx_q == 1
+            ix0[i] = 1; ix1[i] = 1; wx[i] = 0.0
+        else
+            fx = clamp((lon_coords[i] - q_lons[1]) / (q_lons[2] - q_lons[1]), 0.0, Float64(nx_q - 1))
+            k0 = clamp(floor(Int, fx) + 1, 1, nx_q - 1)
+            ix0[i] = k0; ix1[i] = k0 + 1; wx[i] = fx - (k0 - 1)
+        end
+    end
+    iy0 = Vector{Int}(undef, n_lat)
+    iy1 = Vector{Int}(undef, n_lat)
+    wy  = Vector{Float64}(undef, n_lat)
+    for j in 1:n_lat
+        if ny_q == 1
+            iy0[j] = 1; iy1[j] = 1; wy[j] = 0.0
+        else
+            fy = clamp((lat_coords[j] - q_lats[1]) / (q_lats[2] - q_lats[1]), 0.0, Float64(ny_q - 1))
+            k0 = clamp(floor(Int, fy) + 1, 1, ny_q - 1)
+            iy0[j] = k0; iy1[j] = k0 + 1; wy[j] = fy - (k0 - 1)
+        end
+    end
+
+    pt_at(i_q, j_q) = parsed_pts[(j_q - 1) * nx_q + i_q]
+
+    # Precompute kinematic (tau_x, tau_y) at each coarse lattice node
+    tx_nodes = Matrix{Vector{Float64}}(undef, nx_q, ny_q)
+    ty_nodes = Matrix{Vector{Float64}}(undef, nx_q, ny_q)
+    for j_q in 1:ny_q, i_q in 1:nx_q
+        p = pt_at(i_q, j_q)
+        tx_v = Vector{Float64}(undef, nt)
+        ty_v = Vector{Float64}(undef, nt)
+        @inbounds for t in 1:nt
+            u10 = -p.speeds[t] * sind(p.dirs[t])
+            v10 = -p.speeds[t] * cosd(p.dirs[t])
+            tx_v[t], ty_v[t] = wind_speed_to_kinematic_stress(u10, v10)
+        end
+        tx_nodes[i_q, j_q] = tx_v
+        ty_nodes[i_q, j_q] = ty_v
+    end
+
+    function interp_lattice_to_grid(node_vecs::Matrix{Vector{Float64}}, scale::Float64 = 1.0, offset::Float64 = 0.0)
+        out = Array{Float64}(undef, n_lon, n_lat, nt)
+        @inbounds for j in 1:n_lat, i in 1:n_lon
+            x0, x1, tx = ix0[i], ix1[i], wx[i]
+            y0, y1, ty = iy0[j], iy1[j], wy[j]
+            w00 = (1.0 - tx) * (1.0 - ty)
+            w10 = tx * (1.0 - ty)
+            w01 = (1.0 - tx) * ty
+            w11 = tx * ty
+            v00 = node_vecs[x0, y0]
+            v10 = node_vecs[x1, y0]
+            v01 = node_vecs[x0, y1]
+            v11 = node_vecs[x1, y1]
+            for t in 1:nt
+                val = w00 * v00[t] + w10 * v10[t] + w01 * v01[t] + w11 * v11[t]
+                out[i, j, t] = val * scale + offset
+            end
+        end
+        return out
+    end
+
+    tau_x_3d = interp_lattice_to_grid(tx_nodes)
+    tau_y_3d = interp_lattice_to_grid(ty_nodes)
+
+    clat = 0.5 * (Float64(lat_range[1]) + Float64(lat_range[2]))
+    clon = 0.5 * (Float64(lon_range[1]) + Float64(lon_range[2]))
+    wind_attrs = Dict{String, Any}(
+        "source" => use_grid_fetch ? "Open-Meteo ERA5 (gridded $(nx_q)x$(ny_q))" : "Open-Meteo ERA5 (single point)",
+        "spatial_representative_point" => [clon, clat],
+        "spatial_detail" => use_grid_fetch ?
+            "$(nx_q)x$(ny_q) ERA5 lattice bilinearly interpolated across domain" :
+            "point time series replicated over the requested domain",
+        "requested_domain" => [Float64(lon_range[1]), Float64(lon_range[2]), Float64(lat_range[1]), Float64(lat_range[2])],
+        "date" => date_str,
+    )
+
+    # Create TethysDataset
+    lon_dim = Dimension(name=:lon, size=n_lon, coords=lon_coords, units="degrees_east")
+    lat_dim = Dimension(name=:lat, size=n_lat, coords=lat_coords, units="degrees_north")
     time_dim = Dimension(name=:time, size=nt, coords=time_secs, units="seconds since $(date_str)T00:00:00Z", dim_type=DIM_TEMPORAL)
     
     crs = CoordinateSystem(crs="EPSG:4326")
     
-    tau_x_ga = GeoArray(tau_x_3d, (lon_dim, lat_dim, time_dim), crs, Dict("units" => "m2 s-2", "standard_name" => "surface_downward_x_stress"))
-    tau_y_ga = GeoArray(tau_y_3d, (lon_dim, lat_dim, time_dim), crs, Dict("units" => "m2 s-2", "standard_name" => "surface_downward_y_stress"))
+    tau_x_ga = TethysArray(tau_x_3d, (lon_dim, lat_dim, time_dim), crs, Dict("units" => "m2 s-2", "standard_name" => "surface_downward_x_stress"))
+    tau_y_ga = TethysArray(tau_y_3d, (lon_dim, lat_dim, time_dim), crs, Dict("units" => "m2 s-2", "standard_name" => "surface_downward_y_stress"))
     
     coords = Dict(
-        :lon => GeoArray(collect(lon_coords), (lon_dim,), crs, Dict("units" => "degrees_east")),
-        :lat => GeoArray(collect(lat_coords), (lat_dim,), crs, Dict("units" => "degrees_north")),
-        :time => GeoArray(time_secs, (time_dim,), crs, Dict("units" => "seconds since $(date_str)T00:00:00Z"))
+        :lon => TethysArray(lon_coords, (lon_dim,), crs, Dict("units" => "degrees_east")),
+        :lat => TethysArray(lat_coords, (lat_dim,), crs, Dict("units" => "degrees_north")),
+        :time => TethysArray(time_secs, (time_dim,), crs, Dict("units" => "seconds since $(date_str)T00:00:00Z"))
     )
     dims = Dict(:lon => lon_dim, :lat => lat_dim, :time => time_dim)
     variables = Dict("tau_x" => tau_x_ga, "tau_y" => tau_y_ga)
 
     if have_flux
-        for (nm, vals, scale, offset, units, sname) in (
-                ("air_temperature", air_t, 1.0, 273.15, "K", "air_temperature"),
-                ("surface_pressure", sfc_p, 100.0, 0.0, "Pa", "surface_air_pressure"),
-                ("relative_humidity", rel_hum, 1.0, 0.0, "percent", "relative_humidity"),
-                ("cloud_fraction", cloud, 1.0, 0.0, "1", "cloud_area_fraction"),
-                ("sw_down", sw_down, 1.0, 0.0, "W m-2", "surface_downwelling_shortwave_flux"),
+        for (nm, getter, scale, offset, units, sname) in (
+                ("air_temperature", p -> p.air_t,   1.0,   273.15, "K",       "air_temperature"),
+                ("surface_pressure", p -> p.sfc_p,  100.0, 0.0,    "Pa",      "surface_air_pressure"),
+                ("relative_humidity", p -> p.rel_hum, 1.0, 0.0,    "percent", "relative_humidity"),
+                ("cloud_fraction", p -> p.cloud,    1.0,   0.0,    "1",       "cloud_area_fraction"),
+                ("sw_down", p -> p.sw_down,         1.0,   0.0,    "W m-2",   "surface_downwelling_shortwave_flux"),
             )
-            f3 = Array{Float64}(undef, n_lon, n_lat, nt)
-            for t in 1:nt, i in 1:n_lon, j in 1:n_lat
-                f3[i, j, t] = vals[t] * scale + offset
-            end
-            ga = GeoArray(f3, (lon_dim, lat_dim, time_dim), crs, Dict("units" => units, "standard_name" => sname))
+            node_mat = [getter(pt_at(i_q, j_q)) for i_q in 1:nx_q, j_q in 1:ny_q]
+            f3 = interp_lattice_to_grid(node_mat, scale, offset)
+            ga = TethysArray(f3, (lon_dim, lat_dim, time_dim), crs, Dict("units" => units, "standard_name" => sname))
             variables[nm] = ga
         end
     end
 
-    ds = GeoDataset(variables, coords, dims, crs,
+    ds = TethysDataset(variables, coords, dims, crs,
         merge(Dict("title" => "Open-Meteo ERA5 Reanalysis Surface Wind Forcing",
-                   "source" => "Open-Meteo Historical Weather API (ERA5/ECMWF)"),
+                   "source" => use_grid_fetch ?
+                       "Open-Meteo ERA5 (gridded $(nx_q)x$(ny_q))" :
+                       "Open-Meteo Historical Weather API (ERA5/ECMWF)"),
               wind_attrs),
         nothing, output_path)
 
-    save_dataset(output_path, ds; backend = backend, overwrite = force)
+    save_dataset(output_path, ds; backend = backend, overwrite = true)
     verbose && println("Successfully saved winds to: $(output_path)")
     return ds
 end
@@ -269,7 +396,7 @@ end
 """
     build_bulk_surface_flux(wind_file::AbstractString; albedo=0.06) -> Tuple
 
-Read a surface-wind GeoDataset and return (tau_x_array, tau_y_array, heat_flux_function).
+Read a surface-wind TethysDataset and return (tau_x_array, tau_y_array, heat_flux_function).
 
 Returns raw arrays and a heat_flux function that computes flux at (x, y, t, T_surf).
 The heat_flux function signature: (x, y, t, T_surf) -> flux [W/m²]

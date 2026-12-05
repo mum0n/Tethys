@@ -12,7 +12,7 @@ const _SOURCE_PROVIDERS = Dict{Symbol, Function}()
     register_source_provider!(scheme::Union{Symbol, AbstractString}, handler::Function)
 
 Register an acquisition driver plugin for `load_dataset`. `handler` must accept
-`(uri_or_urn::AbstractString; cache_dir, bounds, kwargs...)` and return a `GeoDataset`.
+`(uri_or_urn::AbstractString; cache_dir, bounds, kwargs...)` and return a `TethysDataset`.
 """
 function register_source_provider!(scheme::Union{Symbol, AbstractString}, handler::Function)
     _SOURCE_PROVIDERS[Symbol(scheme)] = handler
@@ -38,7 +38,7 @@ list_source_providers() = sort!(collect(keys(_SOURCE_PROVIDERS)))
 
 """
     load_dataset(uri_or_urn::AbstractString; cache_dir=nothing, bounds=nothing,
-                 force=false, backend=nothing, kwargs...) -> GeoDataset
+                 force=false, backend=nothing, kwargs...) -> TethysDataset
 
 Load a local dataset or acquire it through a registered source provider. Local paths
 are opened with the backend inferred from their path or the explicit `backend`; provider
@@ -56,7 +56,7 @@ function load_dataset(
     cache_dir::Union{Nothing, AbstractString} = nothing,
     bounds = nothing,
     force::Bool = false,
-    backend::Union{Symbol, GeoBackend, Nothing} = nothing,
+    backend::Union{Symbol, TethysBackend, Nothing} = nothing,
     kwargs...
 )
     local_path = isfile(uri_or_urn) || isdir(uri_or_urn)
@@ -69,6 +69,15 @@ function load_dataset(
     provider_key = m !== nothing ? Symbol(lowercase(m[1])) : Symbol(lowercase(uri_or_urn))
     if haskey(_SOURCE_PROVIDERS, provider_key)
         handler = _SOURCE_PROVIDERS[provider_key]
+        if backend === nothing
+            return handler(
+                uri_or_urn;
+                cache_dir = cache_dir,
+                bounds = bounds,
+                force = force,
+                kwargs...
+            )
+        end
         return handler(
             uri_or_urn;
             cache_dir = cache_dir,
@@ -84,11 +93,11 @@ function load_dataset(
 end
 
 """
-    close_dataset(dataset::GeoDataset) -> Nothing
+    close_dataset(dataset::TethysDataset) -> Nothing
 
 Close a dataset and release resources.
 """
-function close_dataset(dataset::GeoDataset)
+function close_dataset(dataset::TethysDataset)
     if dataset.backend !== nothing
         backend_close(dataset.backend, dataset)
     end

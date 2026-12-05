@@ -5,7 +5,7 @@ High-level API: regridding.
 export regrid_dataset, regrid_dataset_regular
 
 """
-    regrid_dataset(ds::GeoDataset, target_grid::GeoDataset; method::Symbol=:bilinear, vars::Vector{String}=String[]) -> GeoDataset
+    regrid_dataset(ds::TethysDataset, target_grid::TethysDataset; method::Symbol=:bilinear, vars::Vector{String}=String[]) -> TethysDataset
 
 Regrid dataset to a target grid.
 
@@ -16,7 +16,7 @@ Regrid dataset to a target grid.
 - `vars`: Variables to regrid (empty = all data variables)
 
 # Returns
-Regridded `GeoDataset`.
+Regridded `TethysDataset`.
 
 # Examples
 ```julia
@@ -24,36 +24,36 @@ ds_regrid = regrid_dataset(ds, target_grid)
 ds_regrid = regrid_dataset(ds, target_grid, method=:nearest, vars=["temperature"])
 ```
 """
-function regrid_dataset(ds::GeoDataset, target_grid::GeoDataset; method::Symbol=:bilinear, vars::Vector{String}=String[])
+function regrid_dataset(ds::TethysDataset, target_grid::TethysDataset; method::Symbol=:bilinear, vars::Vector{String}=String[])
     return regrid(ds, target_grid; method=method, vars=vars)
 end
 
 
 # Convenience: regrid to regular lat/lon grid
 """
-    regrid_dataset_regular(ds::GeoDataset; lon::AbstractVector, lat::AbstractVector, depth::AbstractVector=Float64[], method::Symbol=:bilinear) -> GeoDataset
+    regrid_dataset_regular(ds::TethysDataset; lon::AbstractVector, lat::AbstractVector, depth::AbstractVector=Float64[], method::Symbol=:bilinear) -> TethysDataset
 
 Regrid to a regular lat/lon/depth grid.
 """
-function regrid_dataset_regular(ds::GeoDataset; lon::AbstractVector, lat::AbstractVector, depth::AbstractVector=Float64[], method::Symbol=:bilinear)
+function regrid_dataset_regular(ds::TethysDataset; lon::AbstractVector, lat::AbstractVector, depth::AbstractVector=Float64[], method::Symbol=:bilinear)
     # Build target grid dataset
-    coords = Dict{Symbol, GeoArray}()
+    coords = Dict{Symbol, TethysArray}()
     dims = Dict{Symbol, Dimension}()
     
     lon_dim = Dimension(name=:lon, size=length(lon), coords=lon, units="degrees_east")
     lat_dim = Dimension(name=:lat, size=length(lat), coords=lat, units="degrees_north")
-    coords[:lon] = GeoArray(lon, (lon_dim,), CoordinateSystem(), Dict{String, Any}())
-    coords[:lat] = GeoArray(lat, (lat_dim,), CoordinateSystem(), Dict{String, Any}())
+    coords[:lon] = TethysArray(lon, (lon_dim,), CoordinateSystem(), Dict{String, Any}())
+    coords[:lat] = TethysArray(lat, (lat_dim,), CoordinateSystem(), Dict{String, Any}())
     dims[:lon] = lon_dim
     dims[:lat] = lat_dim
     
     if !isempty(depth)
         dep_dim = Dimension(name=:depth, size=length(depth), coords=depth, units="meters", standard_name="depth")
-        coords[:depth] = GeoArray(depth, (dep_dim,), CoordinateSystem(), Dict{String, Any}())
+        coords[:depth] = TethysArray(depth, (dep_dim,), CoordinateSystem(), Dict{String, Any}())
         dims[:depth] = dep_dim
     end
     
-    target = GeoDataset(Dict{String, GeoArray}(), coords, dims, ds.crs, Dict{String, Any}(), ds.backend, "regular_grid")
+    target = TethysDataset(Dict{String, TethysArray}(), coords, dims, ds.crs, Dict{String, Any}(), ds.backend, "regular_grid")
     
     return regrid_dataset(ds, target; method=method)
 end

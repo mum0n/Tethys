@@ -5,7 +5,7 @@ High-level API: dataset slicing.
 export slice_dataset, slice_dataset_indices, slice_dataset_bbox
 
 """
-    slice_dataset(data::GeoDataset; kwargs...) -> GeoDataset
+    slice_dataset(data::TethysDataset; kwargs...) -> TethysDataset
 
 Return a subset of `data` selected by coordinate range, coordinate list, or single value.
 See `Operations.slice` for the keyword contract: a `(min, max)` pair selects a
@@ -16,7 +16,7 @@ the dimension.
 same way for every backend. It is retained so callers do not have to special-case a
 dataset they happened to load from Zarr.
 """
-function slice_dataset(data::GeoDataset; backend = nothing, kwargs...)
+function slice_dataset(data::TethysDataset; backend = nothing, kwargs...)
     return slice(data; kwargs...)
 end
 
@@ -26,7 +26,7 @@ end
 
 
 """
-    slice_dataset_bbox(ds::GeoDataset; lon_range=nothing, lat_range=nothing, depth_range=nothing, time_range=nothing, backend=nothing) -> GeoDataset
+    slice_dataset_bbox(ds::TethysDataset; lon_range=nothing, lat_range=nothing, depth_range=nothing, time_range=nothing, backend=nothing) -> TethysDataset
 
 Slice to a geographic bounding box given in degrees.
 
@@ -34,7 +34,7 @@ A range is applied only when the dataset has that dimension, so a 2-D bathymetry
 be sliced with the same keyword list as a 4-D temperature set. Ranges outside the
 dataset's extent snap inward, never silently expanding it.
 """
-function slice_dataset_bbox(ds::GeoDataset; lon_range = nothing, lat_range = nothing,
+function slice_dataset_bbox(ds::TethysDataset; lon_range = nothing, lat_range = nothing,
                        depth_range = nothing, time_range = nothing, backend = nothing)
     kwargs = Dict{Symbol, Any}()
     for (dim, rng) in ((:lon, lon_range), (:lat, lat_range), (:depth, depth_range),
@@ -54,13 +54,13 @@ function slice_dataset_bbox(ds::GeoDataset; lon_range = nothing, lat_range = not
 end
 
 """
-    slice_dataset_indices(ds::GeoDataset, coord::Symbol, indices::Vector{Int}) -> GeoDataset
+    slice_dataset_indices(ds::TethysDataset, coord::Symbol, indices::Vector{Int}) -> TethysDataset
 
 Subset to explicit integer indices along `coord`, in the given order. The indices are
 translated to coordinate values, so the result keeps working for every later operation
 that selects by coordinate.
 """
-function slice_dataset_indices(ds::GeoDataset, coord::Symbol, indices::Vector{Int})
+function slice_dataset_indices(ds::TethysDataset, coord::Symbol, indices::Vector{Int})
     haskey(ds.coords, coord) || error(
         "Cannot subset by :$coord: the dataset has no such coordinate. Coordinates: " *
         "$(sort(collect(keys(ds.coords)))).")

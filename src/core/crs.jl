@@ -10,7 +10,7 @@ using CoordRefSystems
 using CoordRefSystems: Shift, WGS84Latest, CRS as CRSSystem, Projected, EPSG, ESRI, string2code
 using Unitful: °, m
 using Interpolations
-using ..Types: GeoDataset, GeoArray, CoordinateSystem
+using ..Types: TethysDataset, TethysArray, CoordinateSystem
 using ..Coordinates: axis, dim_permutation
 
 export
@@ -486,19 +486,7 @@ Construct an `AbstractProjection` instance from configuration parameters.
 - `"rotated"`, `"oblique"`, `"oblique_mercator"`, `"omerc"`: `RotatedFrame`.
 """
 function build_projection(spec::Union{AbstractString, Symbol}; kwargs...)
-    str = string(spec)
-    clean = lowercase(strip(str))
-    if clean in ("lambert", "lcc", "lambert_conformal_conic")
-        return LambertProjection(; kwargs...)
-    elseif clean in ("utm", "universal_transverse_mercator")
-        return UTMProjection(; kwargs...)
-    elseif clean in ("mercator",)
-        return MercatorProjection(; kwargs...)
-    elseif clean in ("geographic", "latlon", "wgs84", "none")
-        return GeographicProjection(; kwargs...)
-    else
-        return build_projection(; crs = str, kwargs...)
-    end
+    return build_projection(; projection = string(spec), kwargs...)
 end
 
 function _projection_from_resolved_crs(
@@ -762,7 +750,7 @@ For those, assuming WGS84 is the documented de-facto convention and preferable t
 every such rotation. The axes are verified to be plausibly geographic first; anything else
 keeps the loud error so a genuinely undeclared planar dataset is never silently mis-rotated.
 """
-function _vector_dataset_source_projection(ds::GeoDataset)
+function _vector_dataset_source_projection(ds::TethysDataset)
     declared = try
         projection_from_crs(ds.crs)
     catch err
@@ -794,7 +782,7 @@ Rotate declared geographic east/north vector pairs into `projection`'s local gri
 Each pair is `(u_name, v_name, output_u_name, output_v_name)`. Spatial coordinates and
 scalar variables are preserved; only listed components are transformed.
 """
-function transform_vector_dataset(ds::GeoDataset, projection::AbstractProjection; pairs::Tuple)
+function transform_vector_dataset(ds::TethysDataset, projection::AbstractProjection; pairs::Tuple)
     source_projection = _vector_dataset_source_projection(ds)
     is_planar(source_projection) && throw(ArgumentError(
         "Vector components must be defined on geographic coordinates before rotation; " *
@@ -828,8 +816,8 @@ function transform_vector_dataset(ds::GeoDataset, projection::AbstractProjection
         v_attrs["vector_frame"] = "model_grid"
         u_attrs["source_component"] = ukey
         v_attrs["source_component"] = vkey
-        variables[string(out_u_name)] = GeoArray(u_grid, u_source.dims, u_source.crs, u_attrs)
-        variables[string(out_v_name)] = GeoArray(v_grid, v_source.dims, v_source.crs, v_attrs)
+        variables[string(out_u_name)] = TethysArray(u_grid, u_source.dims, u_source.crs, u_attrs)
+        variables[string(out_v_name)] = TethysArray(v_grid, v_source.dims, v_source.crs, v_attrs)
     end
 
     attrs = copy(ds.attrs)
@@ -837,7 +825,7 @@ function transform_vector_dataset(ds::GeoDataset, projection::AbstractProjection
     attrs["projection_signature"] = projection_signature(projection)
     attrs["transformation"] =
         "Geographic east/north vector components rotated to local model-grid axes"
-    return GeoDataset(variables, copy(ds.coords), copy(ds.dims), ds.crs, attrs,
+    return TethysDataset(variables, copy(ds.coords), copy(ds.dims), ds.crs, attrs,
                       ds.backend, ds.source)
 end
 
@@ -938,6 +926,62 @@ function ReprojectionGrid(
 end
 
 """
+    _bilinear_axis_brackets(
+        axis_vals::AbstractVector{<:Real},
+        queries::AbstractMatrix{<:Real},
+        in_bounds::BitMatrix
+    ) -> Tuple{Matrix{Int32}, Matrix{Int32}, Matrix{Float32}}
+
+Precompute lower/upper bracketing indices and linear interpolation weights along a
+1D coordinate axis `axis_vals` for all in-bounds query coordinates in `queries`,
+applying flat clamping at the axis boundaries.
+"""
+function _bilinear_axis_brackets(
+    axis_vals::AbstractVector{<:Real},
+    queries::AbstractMatrix{<:Real},
+    in_bounds::BitMatrix
+)
+    ax = Float64.(axis_vals)
+    n_ax = length(ax)
+    nx_t, ny_t = size(queries)
+    i0_mat = Matrix{Int32}(undef, nx_t, ny_t)
+    i1_mat = Matrix{Int32}(undef, nx_t, ny_t)
+    w_mat  = Matrix{Float32}(undef, nx_t, ny_t)
+
+    ax_min = ax[1]
+    ax_max = ax[end]
+
+    issorted(ax) || throw(ArgumentError(
+        "Reprojection grid source axis must be sorted in ascending order."))
+    @inbounds for j in 1:ny_t, i in 1:nx_t
+        if !in_bounds[i, j] || n_ax <= 1
+            i0_mat[i, j] = Int32(1)
+            i1_mat[i, j] = Int32(1)
+            w_mat[i, j]  = 0.0f0
+        else
+            q = Float64(queries[i, j])
+            if q <= ax_min
+                i0_mat[i, j] = Int32(1)
+                i1_mat[i, j] = Int32(1)
+                w_mat[i, j]  = 0.0f0
+            elseif q >= ax_max
+                i0_mat[i, j] = Int32(n_ax)
+                i1_mat[i, j] = Int32(n_ax)
+                w_mat[i, j]  = 0.0f0
+            else
+                idx = searchsortedlast(ax, q)
+                a = ax[idx]
+                b = ax[idx + 1]
+                i0_mat[i, j] = Int32(idx)
+                i1_mat[i, j] = Int32(idx + 1)
+                w_mat[i, j]  = b == a ? 0.0f0 : Float32((q - a) / (b - a))
+            end
+        end
+    end
+    return (i0_mat, i1_mat, w_mat)
+end
+
+"""
     reproject_to_geographic(
         field_2d::AbstractMatrix{<:Real},
         xs::AbstractVector{<:Real},
@@ -956,22 +1000,50 @@ function reproject_to_geographic(
     grid_map::ReprojectionGrid;
     fill_value::Real = NaN32
 )
-    itp = Interpolations.interpolate(
-        (Float64.(xs), Float64.(ys)),
-        Float32.(field_2d),
-        Interpolations.Gridded(Interpolations.Linear())
-    )
-    itp_ext = Interpolations.extrapolate(itp, Interpolations.Flat())
-
     nx_t = length(grid_map.target_lons)
     ny_t = length(grid_map.target_lats)
     out = Matrix{Float32}(undef, nx_t, ny_t)
+    fv = Float32(fill_value)
 
-    for j in 1:ny_t, i in 1:nx_t
+    ix0, ix1, wx = _bilinear_axis_brackets(xs, grid_map.x_coords, grid_map.in_bounds)
+    iy0, iy1, wy = _bilinear_axis_brackets(ys, grid_map.y_coords, grid_map.in_bounds)
+
+    @inbounds for j in 1:ny_t, i in 1:nx_t
         if grid_map.in_bounds[i, j]
-            out[i, j] = itp_ext(grid_map.x_coords[i, j], grid_map.y_coords[i, j])
+            x0 = ix0[i, j]
+            x1 = ix1[i, j]
+            y0 = iy0[i, j]
+            y1 = iy1[i, j]
+            tx = wx[i, j]
+            ty = wy[i, j]
+
+            f00 = Float32(field_2d[x0, y0])
+            f10 = Float32(field_2d[x1, y0])
+            f01 = Float32(field_2d[x0, y1])
+            f11 = Float32(field_2d[x1, y1])
+
+            if isfinite(f00) && isfinite(f10) && isfinite(f01) && isfinite(f11)
+                c0 = f00 + tx * (f10 - f00)
+                c1 = f01 + tx * (f11 - f01)
+                out[i, j] = c0 + ty * (c1 - c0)
+            else
+                w00 = isfinite(f00) ? (1.0f0 - tx) * (1.0f0 - ty) : 0.0f0
+                w10 = isfinite(f10) ? tx * (1.0f0 - ty) : 0.0f0
+                w01 = isfinite(f01) ? (1.0f0 - tx) * ty : 0.0f0
+                w11 = isfinite(f11) ? tx * ty : 0.0f0
+                wsum = w00 + w10 + w01 + w11
+                if wsum > 0.0f0
+                    s = (w00 > 0.0f0 ? w00 * f00 : 0.0f0) +
+                        (w10 > 0.0f0 ? w10 * f10 : 0.0f0) +
+                        (w01 > 0.0f0 ? w01 * f01 : 0.0f0) +
+                        (w11 > 0.0f0 ? w11 * f11 : 0.0f0)
+                    out[i, j] = s / wsum
+                else
+                    out[i, j] = fv
+                end
+            end
         else
-            out[i, j] = Float32(fill_value)
+            out[i, j] = fv
         end
     end
     return out
@@ -987,7 +1059,8 @@ end
     ) -> Array{Float32, 3}
 
 Reproject each horizontal layer of a 3D field from the projected lattice `(xs, ys)`
-onto the geographic grid of `grid_map`.
+onto the geographic grid of `grid_map`. Precomputes horizontal bilinear brackets once
+across all vertical levels to avoid repeated binary searches and slice allocations.
 """
 function reproject_to_geographic(
     field_3d::AbstractArray{<:Real, 3},
@@ -1000,11 +1073,50 @@ function reproject_to_geographic(
     ny_t = length(grid_map.target_lats)
     nz = size(field_3d, 3)
     out = Array{Float32, 3}(undef, nx_t, ny_t, nz)
+    fv = Float32(fill_value)
 
-    for k in 1:nz
-        out[:, :, k] = reproject_to_geographic(
-            field_3d[:, :, k], xs, ys, grid_map; fill_value = fill_value
-        )
+    ix0, ix1, wx = _bilinear_axis_brackets(xs, grid_map.x_coords, grid_map.in_bounds)
+    iy0, iy1, wy = _bilinear_axis_brackets(ys, grid_map.y_coords, grid_map.in_bounds)
+
+    @inbounds for k in 1:nz
+        for j in 1:ny_t, i in 1:nx_t
+            if grid_map.in_bounds[i, j]
+                x0 = ix0[i, j]
+                x1 = ix1[i, j]
+                y0 = iy0[i, j]
+                y1 = iy1[i, j]
+                tx = wx[i, j]
+                ty = wy[i, j]
+
+                f00 = Float32(field_3d[x0, y0, k])
+                f10 = Float32(field_3d[x1, y0, k])
+                f01 = Float32(field_3d[x0, y1, k])
+                f11 = Float32(field_3d[x1, y1, k])
+
+                if isfinite(f00) && isfinite(f10) && isfinite(f01) && isfinite(f11)
+                    c0 = f00 + tx * (f10 - f00)
+                    c1 = f01 + tx * (f11 - f01)
+                    out[i, j, k] = c0 + ty * (c1 - c0)
+                else
+                    w00 = isfinite(f00) ? (1.0f0 - tx) * (1.0f0 - ty) : 0.0f0
+                    w10 = isfinite(f10) ? tx * (1.0f0 - ty) : 0.0f0
+                    w01 = isfinite(f01) ? (1.0f0 - tx) * ty : 0.0f0
+                    w11 = isfinite(f11) ? tx * ty : 0.0f0
+                    wsum = w00 + w10 + w01 + w11
+                    if wsum > 0.0f0
+                        s = (w00 > 0.0f0 ? w00 * f00 : 0.0f0) +
+                            (w10 > 0.0f0 ? w10 * f10 : 0.0f0) +
+                            (w01 > 0.0f0 ? w01 * f01 : 0.0f0) +
+                            (w11 > 0.0f0 ? w11 * f11 : 0.0f0)
+                        out[i, j, k] = s / wsum
+                    else
+                        out[i, j, k] = fv
+                    end
+                end
+            else
+                out[i, j, k] = fv
+            end
+        end
     end
     return out
 end
