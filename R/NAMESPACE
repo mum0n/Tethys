@@ -1,0 +1,81 @@
+# Generated from the R sources; keep in sync with the exported API.
+
+export(
+  # types
+  DIM_SPATIAL, DIM_TEMPORAL, DIM_PARAMETRIC, DIM_GENERIC,
+  new_dimension, new_coordinate_system, coordinate_system_from_attrs,
+  coordinate_system_attributes,
+  is_cartesian, new_tethys_array, new_tethys_dataset, new_backend_capabilities,
+
+  # backends
+  SUPPORTED_URI_SCHEMES, strip_scheme, backend_capabilities,
+
+  # configuration
+  load_config, save_config, get_config_value, resolve_config_path,
+  validate_config, parse_file, require_section, require_key,
+  load_float, load_int, load_bool, load_reals, load_ints,
+  positive, non_negative, unit_range_ok,
+
+  # cli
+  parse_cli_args, print_cli_help,
+
+  # coordinates
+  DEFAULT_DIMENSION_MAPPINGS, AXIS_FIELDS, AXIS_ALIASES, AXIS_UNITS,
+  standardize_dimension_name, axis, dim_permutation, normalize_depth,
+  require_coord, to_positive_down, find_coord_indices, slice_indices,
+  is_regular_grid, grid_spacing, bounding_box, parse_time_units,
+  datetime_to_time, variables_like, is_cached,
+
+  # crs
+  is_planar, resolve_crs, build_projection, project_forward, project_inverse,
+  grid_convergence_angle, geographic_to_rotated, rotated_to_geographic,
+  rotate_vector, unrotate_vector, rotate_vector_to_grid, rotate_vector_to_geo,
+  reproject_to_geographic, utm_to_lonlat, lonlat_to_utm, extract_wkt,
+  is_wgs84_wkt, projection_from_crs, transform_coordinates,
+  projection_signature, build_coordinate_transformer, transform_point,
+  transform_polygon, new_geographic_projection, new_rotated_frame,
+  new_utm_projection, new_lambert_projection, new_mercator_projection,
+  new_reprojection_grid, new_coordinate_transformer,
+
+  # operations
+  slice, values_at, build_index, join_datasets, regrid, aggregate,
+  dataset_summary, dataset_stats, variable_stats, dimension_name,
+
+  # storage
+  register_backend, get_backend, list_backends, infer_backend,
+  STANDARD_AXIS_ORDER, infer_dim_names_from_size, default_chunks,
+  check_declared_dims, backend_open, backend_create, backend_write,
+  backend_close, new_arrow_backend, new_geoparquet_backend,
+
+  # partitioning
+  STANDARD_SPATIAL_COORDINATE_PAIRS, STANDARD_TEMPORAL_CANDIDATES,
+  discretize_data, assign_time_units, spatial_block_cv,
+  estimate_local_kde_with_extrapolation
+)
+
+S3method(backend_capabilities, default)
+S3method(backend_capabilities, tethys_backend_arrow)
+S3method(backend_capabilities, tethys_backend_geoparquet)
+S3method(backend_open, tethys_backend_arrow)
+S3method(backend_open, tethys_backend_geoparquet)
+S3method(backend_create, default)
+S3method(backend_create, tethys_backend_arrow)
+S3method(backend_create, tethys_backend_geoparquet)
+S3method(backend_write, tethys_backend_arrow)
+S3method(backend_write, tethys_backend_geoparquet)
+S3method(backend_close, default)
+S3method(backend_close, tethys_backend_arrow)
+S3method(backend_close, tethys_backend_geoparquet)
+
+S3method(dim, tethys_array)
+S3method(length, tethys_array)
+S3method("[", tethys_array)
+S3method(as.array, tethys_array)
+S3method(print, tethys_array)
+S3method(print, tethys_dataset)
+S3method(print, tethys_dimension)
+S3method("$", tethys_dataset)
+S3method("[[", tethys_dataset)
+S3method(names, tethys_dataset)
+S3method(length, tethys_dataset)
+S3method(dim, tethys_dataset)

@@ -1,0 +1,25 @@
+Package: tethysr
+Type: Package
+Title: Geospatial Data Model and Spatial Utilities for the Tethys Ecosystem
+Version: 0.1.0
+Authors@R: person("Tethys Group", role = c("aut", "cre"))
+Description: R port of the Tethys.jl foundational geospatial layer. Provides a
+    backend-agnostic n-dimensional dataset model with explicit dimension and
+    coordinate-reference metadata, configuration and command-line helpers,
+    coordinate utilities, and a growing set of spatial partitioning
+    primitives.
+License: GPL (>= 2)
+Encoding: UTF-8
+Depends:
+    R (>= 4.0)
+Imports:
+    jsonlite,
+    stats,
+    utils
+Suggests:
+    arrow,
+    Matrix,
+    ncdf4,
+    RcppTOML,
+    sf,
+    terra
