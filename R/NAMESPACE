@@ -46,26 +46,57 @@ export(
   STANDARD_AXIS_ORDER, infer_dim_names_from_size, default_chunks,
   check_declared_dims, backend_open, backend_create, backend_write,
   backend_close, new_arrow_backend, new_geoparquet_backend,
+  new_ncdatasets_backend,
 
   # partitioning
   STANDARD_SPATIAL_COORDINATE_PAIRS, STANDARD_TEMPORAL_CANDIDATES,
   discretize_data, assign_time_units, spatial_block_cv,
-  estimate_local_kde_with_extrapolation
+  estimate_local_kde_with_extrapolation,
+  spatial_weights_matrix, spatial_knn_graph, spatial_radius_graph,
+  ensure_connected, scaling_factor_bym2, adjacency_matrix_to_nb,
+  nb_to_adjacency_matrix, nodes, get_spatial_graph,
+  libgeos_lattice_adjacency_matrix, check_connectivity, calculate_metrics,
+  extract_graph_edges_and_degrees,
+
+  # api
+  resolve_backend, register_source_provider, unregister_source_provider,
+  list_source_providers, load_dataset, close_dataset, save_dataset,
+  slice_dataset, slice_dataset_bbox, slice_dataset_indices, tethys_nearest,
+  sample_dataset, sample_profile, sample_timeseries, merge_datasets,
+  index_dataset, regrid_dataset, regrid_dataset_regular, aggregate_dataset,
+
+  # geometry
+  DEFAULT_COASTLINE_PATH, regrid_2d_field, regrid_3d_field,
+  buffer_distance_to_degrees, expand_domain_with_buffer, point_in_polygon,
+  is_point_on_land, is_marine_water, load_coastline_polygons,
+
+  # bathymetry
+  smooth_bathymetry, get_bathymetry_interpolator, extract_marine_cells,
+  sample_marine_cells
 )
 
 S3method(backend_capabilities, default)
 S3method(backend_capabilities, tethys_backend_arrow)
 S3method(backend_capabilities, tethys_backend_geoparquet)
+S3method(backend_capabilities, tethys_backend_ncdatasets)
 S3method(backend_open, tethys_backend_arrow)
 S3method(backend_open, tethys_backend_geoparquet)
+S3method(backend_open, tethys_backend_ncdatasets)
 S3method(backend_create, default)
 S3method(backend_create, tethys_backend_arrow)
 S3method(backend_create, tethys_backend_geoparquet)
+S3method(backend_create, tethys_backend_ncdatasets)
 S3method(backend_write, tethys_backend_arrow)
 S3method(backend_write, tethys_backend_geoparquet)
+S3method(backend_write, tethys_backend_ncdatasets)
 S3method(backend_close, default)
 S3method(backend_close, tethys_backend_arrow)
 S3method(backend_close, tethys_backend_geoparquet)
+S3method(backend_close, tethys_backend_ncdatasets)
+S3method(regrid_2d_field, default)
+S3method(regrid_2d_field, tethys_dataset)
+S3method(get_bathymetry_interpolator, default)
+S3method(get_bathymetry_interpolator, tethys_dataset)
 
 S3method(dim, tethys_array)
 S3method(length, tethys_array)

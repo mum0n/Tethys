@@ -29,9 +29,23 @@ the Julia control flow and are reviewed by inspection.
   regridding, aggregation, and summary statistics.
 - `R/storage.R` - backend registry, shared storage helpers, and the Arrow /
   GeoParquet drivers (via `arrow` and `sf`).
+- `R/storage_netcdf.R` - NetCDF driver via `ncdf4`.
 - `R/partitioning.R` - coordinate-column resolvers, temporal discretization,
   spatial block cross-validation, and local KDE.
+- `R/partitioning_graphs.R` - spatial weights, k-NN/radius graphs, BYM2 scaling,
+  and graph edge/degree extraction.
+- `R/api.R` - high-level load/save, slicing, sampling, merging, regridding, and
+  aggregation entry points.
+- `R/geometry.R` - 2D/3D regridding, buffer expansion, point-in-polygon tests,
+  and land/marine classification.
+- `R/bathymetry.R` - bathymetric smoothing, bivariate interpolation, and
+  marine cell extraction/sampling.
 - `PORTING.md` - per-source-file inventory and status.
+
+Planned modules are present as comment-only placeholder files (for example
+`R/storage_zarr.R`, `R/sources_fetch.R`, `R/partitioning_tessellation.R`) that
+document their purpose, Julia source, and implementation plan. They contain no
+executable code and do not affect package loading.
 
 ## Usage
 
