@@ -1,110 +1,163 @@
-# Tethys.jl API Specification, Architectural Framework, and Method Reference
-
-`Tethys.jl` is the foundational oceanographic, spatial data, analytical storage, and domain discretization engine for the Tethys ecosystem. The package provides backend-agnostic multidimensional geospatial datasets, standardized coordinate reference systems, hierarchical lakehouse storage, automated spatial and spatiotemporal partitioning, physical data fetchers, cross-mesh topological transfer operators, and computational geometry tools.
-
+---
+title: "Tethys.jl: A Geospatial Data Model, Analytical Lakehouse, and Spatial Partitioning Engine for Oceanographic and Ecological Modelling"
+subtitle: "Coordinate reference systems, multidimensional datasets, reproducible data ingestion, and areal discretization"
+author:
+  - name: Jae S. Choi
+    affiliation: Bedford Institute of Oceanography, Fisheries and Oceans Canada, Dartmouth, Nova Scotia, Canada
+    email: choi.jae.seok@gmail.com
+    orcid: 0000-0003-3632-5723
+date: "December 2026"
+abstract: |
+  Oceanographic and ecological workflows repeatedly solve the same
+  infrastructure problems: they must carry multidimensional arrays with
+  explicit coordinate metadata, persist them in open cross-language formats,
+  transform between geographic and projected frames, delineate marine from
+  terrestrial space, and discretize continuous domains into areal units that a
+  statistical model can consume. Tethys.jl consolidates these operations into a
+  single foundational package for the Tethys ecosystem. Its data model couples
+  N-dimensional arrays to named axes with units, CF-style metadata, and a
+  coordinate reference system. Its storage layer is a medallion lakehouse built
+  on Zarr, NetCDF/NCZarr, GeoParquet, and Apache Arrow, with a unified
+  `write_data`/`read_data` interface for datasets, nested containers, tables,
+  and ragged arrays. Its geodesy layer wraps CoordRefSystems.jl to provide
+  geographic, UTM, Lambert conformal conic, Mercator, and shelf-aligned rotated
+  frames together with vector rotation. Its geometry layer supplies ray-casting
+  containment, coastline masking, bathymetric smoothing, and gravity-wave speed
+  bounds. Its partitioning subsystem implements hexagonal, centroidal Voronoi,
+  K-means, quadtree, binary, hierarchical, agglomerative, and lattice
+  discretizations, builds connected spatial graphs, computes BYM2 spectral
+  scaling factors, synchronizes space-time indices, performs spatial block
+  cross-validation, and constructs cross-mesh linear transfer operators.
+  Environmental acquisition drivers for bathymetry, hydrography, winds, tides,
+  and Copernicus physics are registered behind a provenance manifest with
+  SHA-256 verification. This paper documents the architecture, mathematical
+  foundations, and public API of the package, consolidating the earlier
+  Tethys.jl method reference into a single reproducible manuscript with
+  demonstration figures and a Pandoc build.
+keyword: |
+  Keywords: Geospatial data model, Lakehouse storage, Coordinate reference
+  systems, Voronoi tessellation, BYM2, Spatial graphs, Oceanography, Julia,
+  Reproducible research
+bibliography: references.bib
+citeproc: true
+documentclass: article
+papersize: letterpaper
+fontsize: 11pt
+geometry: margin=2.5cm
+colorlinks: true
+linkcolor: NavyBlue
+urlcolor: RoyalBlue
 ---
 
-## Architectural Framework and Subsystems
+# Introduction
 
-The library is organized into five operational subsystems:
+Spatial analysis in the ocean and in ecology is rarely a single computation. A typical study acquires bathymetry, hydrography, winds, and tides; reconciles their coordinate systems; masks land and shallow water; discretizes the domain into management or modelling units; builds an adjacency graph; and fits a model whose output must be stored in a form that another process can read. Each step has an established literature and a mature library. The difficulty is that the steps share state: the coordinate system chosen during acquisition constrains the geometry used for masking, the masking constrains the partition, the partition determines the graph, and the graph determines the identifiability of the model. Stitching together unrelated packages at every boundary creates repeated metadata translation and version conflicts.
+
+Tethys.jl is a consolidated geospatial foundation layer for the Tethys ecosystem [@Choi2026Tethys]. It combines a multidimensional data model, cloud-native storage drivers, coordinate reference systems, computational geometry, physical data acquisition, and spatial partitioning in one Julia package [@Bezanson2017]. The design principle is verb-object consistency: `load_dataset`, `save_dataset`, `slice_dataset`, `sample_dataset`, `regrid_dataset`, `build_projection`, `project_forward`, `project_inverse`, `assign_spatial_units`, and their relatives form a small vocabulary that downstream packages can compose without re-implementing the plumbing.
+
+This paper introduces the package and consolidates the material previously distributed across the Tethys method reference. Section 2 describes the subsystem decomposition and design principles. Section 3 documents the core data model. Section 4 covers storage and the analytical lakehouse. Section 5 treats coordinate reference systems and rotated frames. Section 6 covers computational geometry and marine masking. Section 7 describes data ingestion and provenance. Section 8 documents the spatial and spatiotemporal partitioning subsystem, including the tessellation algorithms, graph topology, BYM2 scaling, temporal discretization, cross-validation, and cross-mesh transfer operators. Sections 9 and 10 cover the dataset query API and the catalog/run-state layer. Section 11 gives end-to-end examples, Section 12 a guided walkthrough, Section 13 the configuration and command-line helpers, and Section 14 the reproducibility workflow. All demonstration figures are generated by a script checked into the repository and assembled by a Makefile.
+
+# Architectural overview
+
+The library is organized into five operational subsystems, each of which corresponds to a directory under `src/`:
 
 ```
 Tethys
 ├── Core
 │   ├── Types           # TethysDataset, TethysArray, Dimension, CoordinateSystem
-│   ├── Operations      # Slicing, sampling, joining, aggregation, dimension permutation
+│   ├── Operations      # Slicing, sampling, joining, aggregation, permutation
 │   ├── CRS             # CoordRefSystems integration, UTM, LCC, Mercator, rotated frames
 │   ├── Landmask        # Ray-casting, polygon clipping, buffer zones, marine masking
-│   ├── Bathymetry      # Topographic floors, bathymetric interpolators, wave speed constraints
-│   ├── OpenGrid        # Staggered Arakawa C-grid geometric operators and convergence
-│   └── Config & CLI    # TOML configuration validation, path resolution, CLI parsing
+│   ├── Bathymetry      # Topographic floors, interpolators, wave-speed constraints
+│   ├── OpenGrid        # Staggered Arakawa C-grid operators and convergence
+│   └── Config & CLI    # TOML validation, path resolution, CLI parsing
 ├── Storage
 │   ├── StorageRegistry # Format registration, scheme parsing, backend lookup
-│   ├── ZarrBackend     # Chunked, compressed N-dimensional array storage (Zarr.jl)
-│   ├── Zarr            # Chunked Zarr and NCZarr storage interfaces (Zarr.jl)
-│   ├── NCDatasets      # NetCDF-4 / HDF5 storage interface (NCDatasets.jl)
-│   └── GeoParquet      # Columnar partitioned tabular and track storage (Parquet2.jl)
+│   ├── ZarrBackend     # Chunked, compressed N-dimensional arrays (Zarr.jl)
+│   ├── NCDatasets      # NetCDF-4 / HDF5 interface (NCDatasets.jl)
+│   ├── GeoParquet      # Columnar partitioned tables (Parquet2.jl)
+│   └── Arrow           # Arrow IPC and nested containers (Arrow.jl)
 ├── API
-│   ├── Unified Dataset # load_dataset, save_dataset, slice_dataset, sample_dataset, regrid_dataset
-│   ├── TethysStorage      # Hierarchical group and variable lakehouse read/write engine
-│   └── RunState        # Deterministic cache invalidation and artifact management
+│   ├── Unified Dataset # load, save, slice, sample, regrid, join, aggregate, index
+│   ├── TethysStorage   # Hierarchical group and variable lakehouse engine
+│   └── RunState        # Deterministic cache invalidation
 ├── Sources
-│   ├── Manifest        # Provenance registry, SHA-256 verification, data declarations
+│   ├── Manifest        # Provenance registry, SHA-256 verification
 │   ├── Fetchers        # ETOPO, CHS, GLORYS, WOA23, Open-Meteo, TPXO9, Natural Earth
-│   ├── RegionalCube    # 4D spatiotemporal oceanographic assimilation pipeline
-│   ├── Catalog         # TethysDataCatalog, DatasetEntry, search, metadata serialization
+│   ├── RegionalCube    # 4D spatiotemporal oceanographic assimilation
+│   ├── Catalog         # TethysDataCatalog, DatasetEntry, search, serialization
 │   └── Lakehouse       # Medallion directory layout (bronze, silver, gold)
 └── Partitioning
-    ├── SpatialUnits    # Hexagonal, CVT (Lloyd's relaxation), KVT, QVT, BVT, AVT, lattice
-    ├── Tessellation    # Voronoi diagrams, Delaunay triangulation, centroid relaxation
-    ├── HexMesh         # Planar and geographic hexagonal packing and polygon generation
-    ├── SpatialGraphs   # Adjacency matrices, KNN, radius graphs, island bridging
-    ├── BYM2Scaling     # Spectral scaling factor tau calculation for intrinsic CAR models
-    ├── Temporal        # Discretization into quantile, regular, Jenks, and k-means bins
-    ├── CrossValidation # Spatial block cross-validation (k-means and grid blocking)
-    ├── Resharding      # Linear cross-mesh transfer operators (area-weighted, kernel)
-    └── HSIResharding   # Habitat Suitability Index spatial re-projection
-├── Visualization & Mapping (TethysPlots.jl)
-│   ├── Static Graphics # Publication-grade vector maps via Plots.jl
-│   │   ├── Choropleth & Surfaces: choropleth, plot_hexagonal_field, plot_spatial_surface
-│   │   ├── Graphs & Tessellations: spatial_graph_plot, plot_partition
-│   │   ├── Hydrodynamics: plot_advection_arrows, plot_hydrodynamic_section
-│   │   └── Ecology & Tracking: plot_hsi_choropleth, plot_diffusion_map, timeseries_ci
-│   └── Interactive GIS # Standalone web dashboards via Leaflet.js
-│       ├── Vector Maps: leaflet_choropleth, leaflet_spatial_graph, leaflet_spacetime_map
-│       ├── Currents & Flow: leaflet_advection_arrows, leaflet_current_density_map
-│       └── Tracking: leaflet_particle_tracks, leaflet_hydrodynamic_dashboard
+    ├── SpatialUnits    # Hexagonal, CVT, KVT, QVT, BVT, AVT, HVT, lattice
+    ├── Tessellation    # Voronoi diagrams, Delaunay triangulation, relaxation
+    ├── HexMesh         # Planar and geographic hexagonal packing
+    ├── SpatialGraphs   # Adjacency, KNN, radius graphs, island bridging, BYM2
+    ├── Temporal        # Quantile, regular, Jenks, k-means, provided breaks
+    ├── CrossValidation # Spatial block folds
+    └── Resharding      # Linear cross-mesh transfer operators
 ```
 
----
+The visualization layer of the ecosystem, TethysPlots.jl [@Choi2026TethysPlots], is a separate package that consumes the containers and geometry defined here. The thermodynamic formulation that motivates much of the downstream modelling is developed elsewhere [@Choi2026Conjugates].
 
-## Core Multidimensional Data Model
+The package states three design principles in its module documentation. The first is a streamlined architecture: a cohesive single-package deployment that removes inter-package version pinning locks and redundant metadata translations. The second is consistent verb-object semantics, so that the same operation name means the same thing across data types and backends. The third is explicit failure and strict checking: missing coordinate metadata or unsupported schemes raise informative exceptions rather than silent fallbacks or invented coordinates. The third principle is visible throughout the code. A coordinate transformer refuses to infer a CRS from numeric ranges, a depth index outside the available levels raises `BoundsError`, and a dimension mismatch names both lengths.
 
-The data abstraction decouples physical array layouts from geospatial coordinates and storage formats.
+# Core multidimensional data model
 
-### `Dimension`
-Defines an axis of an N-dimensional array:
-- `name::Symbol`: Axis identifier (e.g., `:lon`, `:lat`, `:time`, `:depth`).
-- `size::Union{Int, Nothing}`: Number of elements along the dimension.
-- `coords::Union{AbstractVector, Nothing}`: Ordered coordinate tick vector or range.
-- `units::Union{String, Nothing}`: CF-compliant unit string.
-- `standard_name::Union{String, Nothing}`: CF-compliant standard name.
-- `dim_type::DimensionType`: Classification as `DIM_SPATIAL`, `DIM_TEMPORAL`, `DIM_PARAMETRIC`, or `DIM_GENERIC`.
-- `calendar::Union{String, Nothing}`: Calendar designation for temporal axes.
-- `is_unlimited::Bool`: Flags record/unlimited dimensions.
+The data abstraction decouples physical array layouts from geospatial coordinates and storage formats. Four types carry the model.
 
-### `CoordinateSystem`
-Carries coordinate system metadata:
-- `crs::String`: EPSG code (e.g., `"EPSG:4326"`, `"EPSG:32620"`) or identifier.
-- `proj4::Union{String, Nothing}`: PROJ4 definition string.
-- `wkt::Union{String, Nothing}`: Well-Known Text (WKT) CRS string.
+## `Dimension`
 
-### `TethysArray{T, N, A <: AbstractArray{T, N}} <: AbstractArray{T, N}`
-Wraps an $N$-dimensional array with metadata and implements the standard `AbstractArray` interface:
-- `data::A`: Numerical tensor (`AbstractArray{T, N}`).
-- `dims::NTuple{N, Dimension}`: Tuple of $N$ axis definitions matching `size(data)`.
-- `crs::CoordinateSystem`: Coordinate reference system of spatial axes.
-- `attrs::Dict{String, Any}`: Variable-level attributes (long name, standard units, missing values).
+A `Dimension` defines one axis of an N-dimensional array:
 
-### `TethysDataset`
-Multi-variable container corresponding to an oceanographic state:
-- `variables::Dict{String, TethysArray}`: Named data arrays sharing or spanning coordinate subsets.
-- `coords::Dict{Symbol, TethysArray}`: 1D coordinate vectors.
-- `dims::Dict{Symbol, Dimension}`: Master dictionary of dimension specifications.
-- `crs::CoordinateSystem`: Global dataset CRS.
-- `attrs::Dict{String, Any}`: Global attributes (source URL, processing history, conventions).
-- `backend::Any`: Underlying persistence driver.
-- `source::String`: Storage location (URI or filesystem path).
+- `name::Symbol`: axis identifier, such as `:lon`, `:lat`, `:time`, or `:depth`;
+- `size::Union{Int, Nothing}`: number of elements along the axis;
+- `coords::Union{AbstractVector, Nothing}`: ordered coordinate tick vector or range;
+- `units::Union{String, Nothing}`: CF-compliant unit string [@CFConventions];
+- `standard_name::Union{String, Nothing}`: CF-compliant standard name;
+- `dim_type::DimensionType`: one of `DIM_SPATIAL`, `DIM_TEMPORAL`, `DIM_PARAMETRIC`, or `DIM_GENERIC`;
+- `calendar::Union{String, Nothing}`: calendar designation for temporal axes;
+- `is_unlimited::Bool`: whether the dimension is a record or unlimited dimension.
+
+The `DimensionType` classification lets operations distinguish a spatial axis, which carries a coordinate reference system, from a parametric axis such as a species index, which does not.
+
+## `CoordinateSystem`
+
+A `CoordinateSystem` carries the CRS metadata for the spatial axes:
+
+- `crs::String`: EPSG code or identifier, such as `"EPSG:4326"` or `"EPSG:32620"`;
+- `proj4::Union{String, Nothing}`: PROJ4 definition string;
+- `wkt::Union{String, Nothing}`: Well-Known Text CRS string.
+
+## `TethysArray`
+
+`TethysArray{T, N, A <: AbstractArray{T, N}} <: AbstractArray{T, N}` wraps an N-dimensional array with metadata and implements the standard `AbstractArray` interface:
+
+- `data::A`: the numerical tensor;
+- `dims::NTuple{N, Dimension}`: axis definitions matching `size(data)`;
+- `crs::CoordinateSystem`: CRS of the spatial axes;
+- `attrs::Dict{String, Any}`: variable-level attributes such as long name, units, and missing values.
+
+## `TethysDataset`
+
+`TethysDataset` is the multi-variable container corresponding to an oceanographic state:
+
+- `variables::Dict{String, TethysArray}`: named arrays sharing or spanning coordinate subsets;
+- `coords::Dict{Symbol, TethysArray}`: one-dimensional coordinate vectors;
+- `dims::Dict{Symbol, Dimension}`: master dimension specifications;
+- `crs::CoordinateSystem`: global CRS;
+- `attrs::Dict{String, Any}`: global attributes such as source URL, processing history, and conventions;
+- `backend::Any`: underlying persistence driver;
+- `source::String`: storage location, as a URI or filesystem path.
 
 ```julia
 using Tethys
 
-# Constructing spatial dimensions
-d_lon = Dimension(name = :lon, size = 100, coords = range(-65.0, -60.0, length = 100))
-d_lat = Dimension(name = :lat, size = 80, coords = range(42.0, 46.0, length = 80))
+d_lon = Dimension(name = :lon, size = 100,
+                  coords = range(-65.0, -60.0, length = 100))
+d_lat = Dimension(name = :lat, size = 80,
+                  coords = range(42.0, 46.0, length = 80))
 d_time = Dimension(name = :time, size = 12, coords = 1:12, dim_type = DIM_TEMPORAL)
 
-# Allocating TethysArray
 temp_data = rand(Float32, 100, 80, 12)
 temp_arr = TethysArray(
     temp_data;
@@ -113,7 +166,6 @@ temp_arr = TethysArray(
     attrs = Dict("units" => "degC", "long_name" => "Potential Temperature")
 )
 
-# Bundling into TethysDataset
 ds = TethysDataset(;
     variables = Dict("temperature" => temp_arr),
     coords = Dict(
@@ -126,20 +178,24 @@ ds = TethysDataset(;
 )
 ```
 
----
+# Storage backends and the analytical lakehouse
 
-## Storage Backends and Hierarchical Lakehouse
+Tethys persists spatial cubes, tabular point data, and nested scientific containers using chunked and columnar storage technologies. All formats are open and cross-language; none requires a Julia-specific serializer.
 
-`Tethys.jl` persists spatial cubes, tabular point data, and nested scientific containers using chunked and columnar storage technologies.
+## Backend registry
 
-### Storage Backends
-- **`:zarr`**: Compressed chunked N-dimensional directory store, ideal for 3D/4D spatial hydrodynamic simulations, raster data, and hierarchical nested containers.
-- **`:ncdatasets`**: NetCDF-4 / HDF5 driver via `NCDatasets.jl` (`:nczarr` is routed through `ZarrBackend`).
-- **`:geoparquet`**: Columnar table format via `Parquet2.jl` for point observations, biological survey tows, and Lagrangian particle trajectories.
-- **`:arrow`**: Apache Arrow IPC format via `Arrow.jl` (`.arrow`, `.feather`, `arrow://`, `feather://`) for zero-copy tabular data, ragged-list columns, and self-contained nested containers.
+Four backends are registered at module initialization:
 
-### Unified Data Persistence (`write_data` / `read_data`)
-`TethysDataset`, `Dict`, `NamedTuple`, `DataFrame`, and ragged `Vector{Vector{<:Real}}` structures can be persisted without `JLD2` or `RData`/`RDS` via open, cross-language formats, with automatic optimal backend selection when `backend` and extension are omitted:
+- `:zarr`: a compressed chunked N-dimensional directory store, suited to 3D and 4D hydrodynamic simulations, raster data, and hierarchical nested containers [@ZarrSpec]. `:nczarr` is routed through the same backend.
+- `:ncdatasets`: NetCDF-4 and HDF5 through NCDatasets.jl [@Rew1990; @CFConventions].
+- `:geoparquet`: columnar tables through Parquet2.jl for point observations, biological survey tows, and Lagrangian particle trajectories [@ApacheParquet; @GeoParquet].
+- `:arrow`: Apache Arrow IPC through Arrow.jl for zero-copy tabular data, ragged-list columns, and self-contained nested containers [@ApacheArrow].
+
+The `StorageRegistry` maps URI schemes and file extensions to backends, so `infer_backend` can select a driver from a path such as `lakehouse/gold/ocean.zarr` or `tracks.arrow`. `register_backend`, `get_backend`, and `list_backends` expose the registry to downstream packages.
+
+## Unified persistence
+
+`write_data` and `read_data` persist and reconstruct `TethysDataset`, `Dict`, `NamedTuple`, `DataFrame`, N-dimensional `Array`, and ragged `Vector{Vector{<:Real}}` structures without `JLD2` or `RData`/`RDS`. When the backend and extension are omitted, the optimal backend is selected from the value type: Zarr for datasets, trees, and N-dimensional arrays; Arrow for data frames.
 
 ```julia
 nested = Dict(
@@ -148,36 +204,37 @@ nested = Dict(
     "grid" => rand(Float32, 10, 10)
 )
 
-# Optimal backend selected automatically (:zarr for TethysDataset/trees/N-D, :arrow for DataFrames)
 write_data("lakehouse/silver/nested", nested; overwrite = true)
 loaded = read_data("lakehouse/silver/nested")
 
-# Or explicit format via extension / backend
 write_data("lakehouse/silver/nested.arrow", nested; overwrite = true)
 loaded_arrow = read_data("lakehouse/silver/nested.arrow")
 ```
 
-### Medallion Lakehouse Hierarchy
-Data assets are organized across three analytical tiers:
-- **Bronze Tier (`lakehouse/bronze/`)**: Unaltered raw downloads (ETOPO NetCDF, WOA23 ASCII, TPXO9 binaries) preserving exact external provenance.
-- **Silver Tier (`lakehouse/silver/`)**: Standardized, validated, and quality-controlled datasets reprojected to standard CRS and cleaned of non-finite values.
-- **Gold Tier (`lakehouse/gold/`)**: Integrated model-ready data cubes, assimilated state spaces, and spatial graph discretization tables.
+The round trip preserves nested dictionaries, named tuples, dates, data frames, and ragged vectors because each backend stores a schema alongside the payload rather than relying on a language-specific type tag.
 
-### `TethysStorage` Analytical API
-Provides group-based variable and `TethysDataset` reading and writing into lakehouse stores (`:zarr`, `:ncdatasets`, `:nczarr`, `:geoparquet`, and `:arrow`), with capability introspection via `backend_capabilities(storage)`:
+## Medallion lakehouse hierarchy
+
+Data assets are organized across three analytical tiers:
+
+- bronze (`lakehouse/bronze/`): unaltered raw downloads, preserving exact external provenance;
+- silver (`lakehouse/silver/`): standardized, validated, quality-controlled datasets reprojected to a standard CRS and cleaned of non-finite values;
+- gold (`lakehouse/gold/`): integrated model-ready cubes, assimilated state spaces, and spatial graph discretization tables.
+
+The hierarchy is a convention enforced by the helper functions (`lakehouse_dir`, `project_lakehouse_path`, `store_root`, `store_path`, `storage_file_path`) rather than a database constraint. Its purpose is to make the provenance of a model input auditable: a gold artifact can be traced through silver to the bronze download recorded in the manifest.
+
+## `TethysStorage`
+
+`TethysStorage` provides group-based variable and dataset reading and writing into lakehouse stores across the registered backends. A store is opened once and then addressed by group and variable name:
 
 ```julia
-# Open hierarchical lakehouse store
-gs = open_tethys_storage("lakehouse/gold/ocean_model.zarr"; backend = :zarr, create = true)
+gs = open_tethys_storage("lakehouse/gold/ocean_model.zarr";
+                         backend = :zarr, create = true)
 
-# Create group for simulation step
 create_storage_group(gs, "step_001")
 
-# Write variable slice or full TethysDataset / nested container (preserving dims, coords, CRS, attrs)
 write_storage_variable!(gs, "step_001", "salinity", rand(Float32, 50, 50, 20))
-# write_data(gs, "step_001", ds)
 
-# Introspect available groups and read back data or full TethysDataset / nested container
 groups = list_storage_groups(gs)
 sal = read_storage_variable(gs, "step_001", "salinity")
 ds = read_data(gs, "step_001")
@@ -185,462 +242,544 @@ ds = read_data(gs, "step_001")
 close_tethys_storage(gs)
 ```
 
----
+`has_storage_group`, `list_storage_variables`, and `backend_capabilities` support introspection before a read or write. The group tree mirrors the directory hierarchy of a Zarr store, so an external reader can inspect the archive with any Zarr implementation.
 
-## Coordinate Reference Systems and Projections
+# Coordinate reference systems and projections
 
-Geographic computations and numerical ocean models operate in metric Cartesian space. `Tethys.jl` wraps `CoordRefSystems.jl` to provide geodesy and coordinate transformations.
+Geographic computations and numerical ocean models operate in metric Cartesian space. Tethys wraps CoordRefSystems.jl [@CoordRefSystems] to provide geodesy, projections, and coordinate transformations with explicit CRS declarations [@Snyder1987].
 
-### Supported Projections
-- **Geographic (`GeographicProjection`)**: Angular longitude/latitude on the WGS84 ellipsoid ($a = 6378137.0\,\text{m}$, $f = 1/298.257223563$).
-- **Universal Transverse Mercator (`UTMProjection`)**: Conformal transverse cylindrical projection preserving local conformal geometry across $6^\circ$ longitudinal zones.
-- **Lambert Conformal Conic (`LambertProjection`)**: Secant conical projection with two standard parallels ($\phi_1, \phi_2$), standard for regional mid-latitude oceanography.
-- **Mercator (`MercatorProjection`)**: Conformal cylindrical projection maintaining rhumb lines.
-- **Rotated Numerical Grid (`RotatedFrame`)**: Custom planar rotation for shelf-aligned oceanographic simulation domains.
+## Supported projections
 
-### Mathematical Formulations
+- Geographic (`GeographicProjection`): angular longitude/latitude on the WGS84 ellipsoid ($a = 6378137.0$ m, $f = 1/298.257223563$).
+- Universal Transverse Mercator (`UTMProjection`): conformal transverse cylindrical projection across $6^\circ$ zones.
+- Lambert conformal conic (`LambertProjection`): secant conical projection with two standard parallels, standard for regional mid-latitude oceanography.
+- Mercator (`MercatorProjection`): conformal cylindrical projection preserving rhumb lines.
+- Rotated numerical grid (`RotatedFrame`): planar rotation for shelf-aligned simulation domains.
 
-#### Lambert Conformal Conic Forward Transformation
+## Lambert conformal conic
+
 Given central meridian $\lambda_0$, origin latitude $\phi_0$, and standard parallels $\phi_1, \phi_2$:
-$$n = \frac{\ln(\cos\phi_1) - \ln(\cos\phi_2)}{\ln\left(\tan(\frac{\pi}{4} + \frac{\phi_2}{2})\right) - \ln\left(\tan(\frac{\pi}{4} + \frac{\phi_1}{2})\right)}$$
-$$F = \frac{\cos\phi_1 \left(\tan(\frac{\pi}{4} + \frac{\phi_1}{2})\right)^n}{n}$$
-$$\rho(\phi) = \frac{a F}{\left(\tan(\frac{\pi}{4} + \frac{\phi}{2})\right)^n}, \quad \theta = n(\lambda - \lambda_0)$$
-$$x = \rho \sin\theta + x_0, \quad y = \rho_0 - \rho \cos\theta + y_0$$
 
-#### Vector Rotation Between Geographic and Grid Frames
-Let $\theta_{\text{rot}}$ be the grid alignment angle and $\gamma$ be the local grid convergence angle. For zonal and meridional velocities $(u_{\text{geo}}, v_{\text{geo}})$:
-$$\alpha = \theta_{\text{rot}} + \gamma$$
-$$\begin{bmatrix} u_{\text{grid}} \\ v_{\text{grid}} \end{bmatrix} = \begin{bmatrix} \cos\alpha & \sin\alpha \\ -\sin\alpha & \cos\alpha \end{bmatrix} \begin{bmatrix} u_{\text{geo}} \\ v_{\text{geo}} \end{bmatrix}$$
+$$
+n = \frac{\ln(\cos\phi_1) - \ln(\cos\phi_2)}
+{\ln\!\left(\tan\!\left(\frac{\pi}{4} + \frac{\phi_2}{2}\right)\right)
+ - \ln\!\left(\tan\!\left(\frac{\pi}{4} + \frac{\phi_1}{2}\right)\right)},
+$$
+
+$$
+F = \frac{\cos\phi_1 \left(\tan\!\left(\frac{\pi}{4} + \frac{\phi_1}{2}\right)\right)^n}{n},
+$$
+
+$$
+\rho(\phi) = \frac{a F}{\left(\tan\!\left(\frac{\pi}{4} + \frac{\phi}{2}\right)\right)^n},
+\qquad \theta = n(\lambda - \lambda_0),
+$$
+
+$$
+x = \rho \sin\theta + x_0, \qquad y = \rho_0 - \rho \cos\theta + y_0,
+$$
+
+where $a$ is the ellipsoid semi-major axis, $(x_0, y_0)$ is the false origin, and $\rho_0 = \rho(\phi_0)$.
+
+## Vector rotation between geographic and grid frames
+
+Let $\theta_{\mathrm{rot}}$ be the grid alignment angle and $\gamma$ the local grid convergence angle. For zonal and meridional velocities $(u_{\mathrm{geo}}, v_{\mathrm{geo}})$:
+
+$$
+\alpha = \theta_{\mathrm{rot}} + \gamma,
+\qquad
+\begin{bmatrix} u_{\mathrm{grid}} \\ v_{\mathrm{grid}} \end{bmatrix}
+=
+\begin{bmatrix} \cos\alpha & \sin\alpha \\ -\sin\alpha & \cos\alpha \end{bmatrix}
+\begin{bmatrix} u_{\mathrm{geo}} \\ v_{\mathrm{geo}} \end{bmatrix}.
+$$
+
+The rotation is used when a model grid is aligned with the shelf break rather than with true east and north. `rotate_vector` applies the angle directly, `rotate_vector_to_grid` and `rotate_vector_to_geo` account for the projection's convergence, and `grid_convergence_angle` returns $\gamma$ for a projection at a given point. `optimal_shelf_rotation_angle` estimates the alignment angle from coastline geometry.
+
+![Velocity vectors at four stations in the geographic frame (left) and in a shelf-aligned rotated frame (right) for an alignment angle of $-25.8^\circ$. The rotation preserves vector magnitude while changing the components.](media/fig_rotated_vectors.png){#fig_rotated width=85%}
+
+## Transformation API
+
+`build_projection` resolves an EPSG string or a projection specification into a projection object. `project_forward` and `project_inverse` move between longitude/latitude and projected coordinates. `reproject_to_geographic` handles a dataset as a whole, `transform_coordinates` handles coordinate arrays, and `transform_vector_dataset` rotates vector components in place while transforming their positions. `projection_signature` summarizes a projection for caching and provenance.
+
+The strict coordinate transformer used by downstream mapping code is built on the same machinery:
 
 ```julia
-# Resolve CRS from EPSG identifier
 proj_utm = build_projection("EPSG:32620")
 
-# Forward projection (Lon/Lat -> Metric X/Y)
 x, y = project_forward(proj_utm, -63.57, 44.65)
-
-# Inverse projection (Metric X/Y -> Lon/Lat)
 lon, lat = project_inverse(proj_utm, x, y)
 
-# Rotate velocity vectors to shelf orientation
 u_shelf, v_shelf = rotate_vector(1.2, -0.4, -30.0)
 ```
 
----
+A `CoordinateTransformer` requires a declared source CRS. It raises an `ArgumentError` when none is supplied and rejects contradictory declarations such as `is_geo = true` with a projected CRS. Coordinates are never classified by their numeric ranges.
 
-## Computational Geometry and Marine Domain Masking
+# Computational geometry and marine masking
 
-Numerical hydrodynamic solvers and spatial assessment tools require accurate boundary delineation between terrestrial topography and ocean cells.
+Numerical hydrodynamic solvers and spatial assessment tools require an accurate boundary between terrestrial topography and ocean cells.
 
-### Methods and Capabilities
-- **`point_in_polygon(x, y, poly_x, poly_y)`**: Exact Jordan curve theorem ray-casting algorithm to test containment in arbitrary complex non-convex coastal polygons.
-- **`is_marine_water(lon, lat; coastline)`**: Determines whether a geographic coordinate is located in open marine waters against high-resolution coastline polygons.
-- **`buffer_distance_to_degrees(dist_km, lat)`**: Converts planar buffer distances in kilometers to local angular degrees accounting for latitude convergence ($\Delta \lambda = \Delta x / (111.32 \cos\phi)$).
-- **`smooth_bathymetry(field; passes = 4, alpha = 0.5, h_min = 0.0, h_max = 0.0)`**: Topographic relaxation and depth bounding. Constraining maximum water depth bounds the barotropic gravity wave speed:
-$$c_{\text{grav}} = \sqrt{g H_{\max}}$$
-Restricting $H_{\max} \le 1500\,\text{m}$ bounds $c_{\text{grav}} \le 121.3\,\text{m/s}$, keeping split-explicit free-surface subcycling within its barotropic CFL bound.
-- **Hypertidal Dampening**: Masking shallow dynamic estuaries (such as the upper Bay of Fundy) prevents non-linear tidal resonance and vertical velocity spikes in regional shelf models.
+## Containment and buffering
 
----
-
-## Data Ingestion, Physical Fetchers, and Provenance Manifest
-
-The `Manifest` module enforces reproducible data acquisition with strict metadata, URLs, and cryptographic hash verification.
-
-### Supported Physical Sources
-- **Bathymetry**:
-  - `ETOPO 2022`: 15 arc-second global relief model (`fetch_erddap_bathymetry`).
-  - `CHS`: Canadian Hydrographic Service non-navigational digital elevation models.
-  - Unified loader: `load_bathymetry_grid(; lon_range, lat_range, source = nothing, varname = "elevation")` across `BATHYMETRY_SOURCES`.
-- **Ocean Hydrodynamics & Climatology**:
-  - `GLORYS12V1`: Copernicus Marine $1/12^\circ$ daily reanalysis carrying 3D velocities, temperature, and salinity (`fetch_copernicus_physics_subset`).
-  - `WOA23`: World Ocean Atlas 2023 decadal monthly hydrographic climatology (`fetch_woa23`, `load_woa23_interpolators`).
-- **Atmospheric Forcing**:
-  - `Open-Meteo`: Hourly 10-meter surface wind components ($u_{10}, v_{10}$) converted to kinematic surface wind stress via the Large & Pond (1981) drag formulation (`fetch_open_meteo_winds`).
-- **Tidal Forcing**:
-  - `TPXO9-Atlas`: High-resolution global tidal atlas supplying complex harmonic velocity constituents ($M_2, S_2, N_2, K_1, O_1$) for open-boundary condition generation (`fetch_tpxo9_velocity`).
-- **Coastline Geography**:
-  - `Natural Earth`: Global vector shorelines (`fetch_natural_earth_coastline`).
-  - Bundled Scotian Shelf rings: Static, validated coastal contours for Atlantic Canada (`SCOTIAN_SHELF_COASTLINE`).
-
-### Provenance and Verification
-Every download is indexed in `DATA_SOURCES` and tracked via `data_provenance.json`:
+- `point_in_polygon(x, y, poly_x, poly_y)` implements the Jordan curve ray-casting test for arbitrary non-convex coastal polygons.
+- `polygons_intersect(poly1, poly2)` handles ring collections and LibGEOS geometries [@GEOS].
+- `is_marine_water(lon, lat; coastline)` returns `false` when the point lies on land and, when bathymetry is supplied, requires the seabed to be deeper than a minimum threshold.
+- `buffer_distance_to_degrees(dist_km, lat)` converts a planar buffer distance in kilometres to local angular degrees, $\Delta \lambda = \Delta x / (111.32 \cos\phi)$.
 
 ```julia
-# Fetch verified inputs with SHA-256 integrity checks
+marine = is_marine_water(-63.5, 44.2; coastline = SCOTIAN_SHELF_COASTLINE)
+
+ring_xy = (ring.lons, ring.lats)  # for each bundled coastline ring
+inside = point_in_polygon(-63.5, 44.2, ring_xy[1], ring_xy[2])
+```
+
+![Marine masking on the Scotian Shelf. Coastline rings are drawn as outlines; gridded points are coloured by the boolean result of `is_marine_water`, with terrestrial points in orange and marine points in blue.](media/fig_landmask.png){#fig_landmask width=80%}
+
+## Bathymetric smoothing and wave-speed bounds
+
+`smooth_bathymetry(field; passes = 4, alpha = 0.5, h_min = 0.0, h_max = 0.0)` performs topographic relaxation and depth bounding. Constraining maximum water depth bounds the barotropic gravity wave speed,
+
+$$
+c_{\mathrm{grav}} = \sqrt{g H_{\max}},
+$$
+
+so that $H_{\max} \le 1500$ m gives $c_{\mathrm{grav}} \le 121.3$ m/s. This keeps split-explicit free-surface subcycling inside its barotropic CFL bound [@Gill1982]. Hypertidal dampening masks shallow dynamic estuaries, such as the upper Bay of Fundy, where non-linear tidal resonance would otherwise produce vertical velocity spikes in a regional shelf model.
+
+The `OpenGrid` subsystem adds staggered Arakawa C-grid geometric operators and convergence diagnostics [@Arakawa1977], which are used when a model's velocity and scalar fields live on different grid locations.
+
+## Spatial surface reconstruction
+
+`build_spatial_domain_grid(coords; grid_res, ext_factor, domain_bbox)` returns a uniform grid spanning a padded bounding box, and `reconstruct_spatial_surface(coords, values; grid_res, ext_factor, length_scale, nugget, domain_bbox)` reconstructs a continuous field from scattered observations on that grid. The field is represented as a regularized Matérn-3/2 expansion [@Matern1960; @Rasmussen2006]:
+
+$$
+z(\mathbf{x}_0) = \bar{z} + \sum_{i=1}^{N} \alpha_i \, k(\lVert \mathbf{x}_0 - \mathbf{x}_i \rVert),
+\qquad
+k(r) = \left(1 + \frac{\sqrt{3}\,r}{\ell}\right) \exp\!\left(-\frac{\sqrt{3}\,r}{\ell}\right),
+$$
+
+with dual coefficients $\boldsymbol{\alpha} = (\mathbf{K} + \lambda \mathbf{I})^{-1}(\mathbf{z} - \bar{z}\mathbf{1})$ and $\lambda = \max(\tau \operatorname{Var}(\mathbf{z}), 10^{-8})$. When no length scale is supplied, $\ell = \max(1.5\sqrt{\Delta x \Delta y / (\pi N)}, 0.05 \max(\Delta x, \Delta y))$. The system is solved by Cholesky factorization for $N \le 2000$; larger samples fall back to a normalized kernel-weighted average. The function returns `(grid_x, grid_y, surface)`.
+
+# Environmental data ingestion and provenance
+
+The `Manifest` module enforces reproducible acquisition with strict metadata, URLs, and cryptographic hash verification.
+
+## Sources
+
+Bathymetry:
+
+- ETOPO 2022, the 15 arc-second global relief model, through `fetch_erddap_bathymetry` [@ETOPO2022];
+- Canadian Hydrographic Service non-navigational digital elevation models [@CHS];
+- a unified loader, `load_bathymetry_grid(; lon_range, lat_range, source = nothing, varname = "elevation")`, across `BATHYMETRY_SOURCES`.
+
+Ocean hydrodynamics and climatology:
+
+- GLORYS12V1, the Copernicus Marine $1/12^\circ$ daily reanalysis carrying 3D velocities, temperature, and salinity, through `fetch_copernicus_physics_subset` [@JeanMichel2021];
+- WOA23, the World Ocean Atlas 2023 hydrographic climatology, through `fetch_woa23` and `load_woa23_interpolators` [@WOA2023].
+
+Atmospheric forcing:
+
+- Open-Meteo hourly 10 m wind components $(u_{10}, v_{10})$, converted to kinematic surface wind stress with the Large and Pond drag formulation, through `fetch_open_meteo_winds` [@OpenMeteo2023; @Large1981].
+
+Tidal forcing:
+
+- TPXO9-Atlas complex harmonic velocity constituents ($M_2, S_2, N_2, K_1, O_1$) for open-boundary conditions, through `fetch_tpxo9_velocity` [@Egbert2002].
+
+Coastline geography:
+
+- Natural Earth global vector shorelines through `fetch_natural_earth_coastline` [@NaturalEarth];
+- bundled, validated Scotian Shelf rings (`SCOTIAN_SHELF_COASTLINE`) for offline runs.
+
+## Manifest and verification
+
+Every download is indexed in `DATA_SOURCES` and tracked through a provenance record. The record includes the source title, licence, URL, retrieval date, and SHA-256 digest.
+
+```julia
 bathymetry_file = fetch_input(:bathymetry, "lakehouse/bronze"; strict = true)
 
-# Inspect declared properties
 manifest_entry = data_source(:bathymetry)
 println("Source Title: ", manifest_entry.title)
 println("License:      ", manifest_entry.license)
 ```
 
----
+`data_provenance`, `available_data`, `data_summary`, and `buildable_sources` expose the registry. A `strict = true` fetch recomputes the digest and raises an error on mismatch rather than accepting a partially downloaded file. `RegionalCubeConfig` and `assimilate_regional_cube` combine the drivers into a 4D spatiotemporal cube on standard ocean depths.
 
-## Spatial and Spatiotemporal Partitioning Subsystem
+# Spatial and spatiotemporal partitioning
 
-In Bayesian spatiotemporal modeling, continuous Gaussian processes scale with cubic complexity $\mathcal{O}(N^3)$ in the number of observations $N$. Areal Gaussian Markov Random Field (GMRF) models (such as BYM2 and ICAR in `TethysBayes`), in contrast, scale as $\mathcal{O}(S^{1.5})$ to $\mathcal{O}(S)$, where $S$ is the number of discrete spatial units.
+## Why partition
 
-The `Tethys.Partitioning` subsystem discretizes continuous 2D spatial domains into discrete areal units $\Omega = \bigcup_{i=1}^S A_i$, constructs topological neighborhood adjacency matrices $W \in \mathbb{R}^{S \times S}$, enforces graph connectivity, scales precision matrices for BYM2 models, discretizes temporal dimensions, executes spatial cross-validation, and provides cross-mesh linear transfer operators.
+In Bayesian spatiotemporal modelling, a continuous Gaussian process scales as $\mathcal{O}(N^3)$ in the number of observations $N$. Areal Gaussian Markov random field models, such as BYM2 and ICAR, scale as $\mathcal{O}(S^{1.5})$ to $\mathcal{O}(S)$ in the number of discrete units $S$ [@Besag1974; @Besag1991; @Riebler2016]. Discretizing a continuous domain is therefore both a statistical and a computational act: it reduces the problem to a graph, at the cost of imposing a particular scale and zoning on the data.
 
-```
-                               ┌────────────────────────────────────────┐
-                               │  Continuous Observations (s_x, s_y, t)  │
-                               └───────────────────┬────────────────────┘
-                                                   │
-                   ┌───────────────────────────────┴───────────────────────────────┐
-                   ▼                                                               ▼
-     ┌────────────────────────────┐                                  ┌────────────────────────────┐
-     │   Spatial Partitioning     │                                  │   Temporal Discretization  │
-     │  (:avt, :cvt, :hex, etc.)  │                                  │  (Quantile, Jenks, KMeans) │
-     └─────────────┬──────────────┘                                  └─────────────┬──────────────┘
-                   │                                                               │
-                   ▼                                                               ▼
-     ┌────────────────────────────┐                                  ┌────────────────────────────┐
-     │  Areal Units & Graph (W)   │                                  │     Time Units (t_idx)     │
-     │  Centroids & Polygons      │                                  │     Breaks & Midpoints     │
-     └─────────────┬──────────────┘                                  └─────────────┬──────────────┘
-                   │                                                               │
-                   └───────────────────────────────┬───────────────────────────────┘
-                                                   │
-                                                   ▼
-                                 ┌───────────────────────────────────┐
-                                 │  Spatiotemporal Indexing (st_idx) │
-                                 │  BYM2 Spectral Scaling Factor (τ) │
-                                 │  Spatial Block Cross-Validation   │
-                                 │  Cross-Mesh Transfer Operator (P) │
-                                 └───────────────────────────────────┘
-```
+The `Tethys.Partitioning` subsystem discretizes a continuous 2D domain into areal units $\Omega = \bigcup_{i=1}^{S} A_i$, constructs adjacency matrices $W \in \mathbb{R}^{S \times S}$, enforces graph connectivity, scales precision matrices for BYM2, discretizes time, performs spatial cross-validation, and provides cross-mesh transfer operators.
 
-### Mathematical Formulations and Tessellation Algorithms
+## Voronoi and Delaunay foundations
 
-#### Voronoi Tessellation Fundamentals
-Given a bounded 2D domain $\Omega \subset \mathbb{R}^2$ and a set of $S$ distinct generator seeds $C = \{c_1, c_2, \dots, c_S\} \subset \Omega$, the Voronoi cell $V_i$ corresponding to generator $c_i$ is defined as:
-$$V_i = \left\{ x \in \Omega \;\middle|\; \|x - c_i\|_2 \le \|x - c_j\|_2, \quad \forall j \ne i \right\}$$
+Given a bounded domain $\Omega \subset \mathbb{R}^2$ and $S$ generator seeds $C = \{c_1, \dots, c_S\} \subset \Omega$, the Voronoi cell of $c_i$ is [@Voronoi1908; @Okabe2000]
 
-The collection $\mathcal{V}(C) = \{V_1, V_2, \dots, V_S\}$ forms a convex polygonal partition of $\Omega$. The Delaunay triangulation $\mathcal{D}(C)$ is the planar geometric dual of $\mathcal{V}(C)$: two seeds $c_i$ and $c_j$ share an edge in $\mathcal{D}(C)$ if and only if their Voronoi cells share a boundary segment $\partial V_i \cap \partial V_j \ne \emptyset$. In `Tethys`, all Voronoi polygons are computed via Delaunay triangulation (`DelaunayTriangulation.jl`) and clipped against the domain's convex or buffered hull geometry using `LibGEOS.jl`.
+$$
+V_i = \left\{ x \in \Omega \;\middle|\; \lVert x - c_i \rVert_2 \le \lVert x - c_j \rVert_2, \quad \forall j \ne i \right\}.
+$$
 
-#### Centroidal Voronoi Tessellation (`:cvt`)
-A Centroidal Voronoi Tessellation (CVT) is a Voronoi diagram where each generator seed $c_i$ coincides with the geometric center of mass (centroid) $c_i^*$ of its associated Voronoi region $V_i$:
-$$c_i^* = \frac{\int_{V_i} x \, \rho(x) \, dx}{\int_{V_i} \rho(x) \, dx}$$
+The collection $\mathcal{V}(C) = \{V_1, \dots, V_S\}$ is a convex polygonal partition of $\Omega$. The Delaunay triangulation $\mathcal{D}(C)$ is its planar dual: two seeds share an edge in $\mathcal{D}(C)$ exactly when their Voronoi cells share a boundary segment [@Delaunay1934]. Tethys computes Voronoi polygons from the Delaunay triangulation and clips them against the domain hull with LibGEOS.
 
-When the density function $\rho(x) \equiv 1$ (uniform density), $c_i^*$ is the geometric centroid. CVTs minimize the spatial quantization energy:
-$$\mathcal{E}(C, \mathcal{V}) = \sum_{i=1}^S \int_{V_i} \|x - c_i\|^2 \, dx$$
+## Tessellation algorithms
 
-Lloyd's Relaxation algorithm executes the following sequence:
-- Sample $S$ initial seeds $C^{(0)} = \{c_1^{(0)}, \dots, c_S^{(0)}\}$ using density-weighted KD-tree sampling.
-- Construct $\mathcal{V}(C^{(t)})$ clipped to the domain boundary $\Omega$.
-- Compute geometric centroids $c_i^{(t+1)} = \text{centroid}(V_i^{(t)})$.
-- Compute mean displacement $\delta = \frac{1}{S} \sum_{i=1}^S \|c_i^{(t+1)} - c_i^{(t)}\|$ and terminate when $\delta < \text{tolerance}$ or upon reaching `max_iter`.
+`assign_spatial_units` selects an algorithm through `area_method`.
 
-#### K-Means Density-Balanced Voronoi Tessellation (`:kvt`)
-Unlike CVT which moves centroids toward the geometric center of the polygon, KVT moves seeds toward the empirical mean of the observational data points residing within each Voronoi cell:
-$$c_i^{(t+1)} = (1 - \gamma) c_i^{(t)} + \gamma \left( \frac{1}{|N_i|} \sum_{x_j \in N_i} x_j \right)$$
-where $N_i = \{x_j \in \text{Data} \mid \arg\min_k \|x_j - c_k\| = i\}$ is the set of points assigned to cell $i$, and $\gamma \in (0, 1]$ is a relaxation damping factor (initial $\gamma_0 = 0.7$, decaying by $0.99$ per iteration). This clusters smaller, high-resolution polygons in regions with dense observations while expanding larger polygons in sparse regions, keeping point counts per cell balanced.
+### Centroidal Voronoi tessellation (`:cvt`)
 
-#### Quadtree Voronoi Tessellation (`:qvt`)
-Hierarchical space-partitioning method that recursively subdivides regions into four quadrants based on bivariate medians:
-$$\tilde{x} = \text{median}(\{x_j \mid x_j \in R\}), \quad \tilde{y} = \text{median}(\{y_j \mid y_j \in R\})$$
-Subdivision continues on regions exceeding `min_points` until the target unit count `target_units` or coefficient of variation (CV) threshold is achieved.
+A CVT is a Voronoi diagram in which each seed coincides with the centroid of its region [@Du1999]:
 
-#### Binary Voronoi Tessellation (`:bvt`)
-Recursively bisects regions along their principal axis of maximum variance:
-$$d^* = \arg\max_{d \in \{x, y\}} \operatorname{Var}(p_d \mid p \in R)$$
-The region is bisected along the median of dimension $d^*$:
-$$R_{\text{left}} = \{p \in R \mid p_{d^*} \le \text{median}(p_{d^*})\}, \quad R_{\text{right}} = \{p \in R \mid p_{d^*} > \text{median}(p_{d^*})\}$$
-This method is fast, insensitive to anisotropic coordinate scaling, and adapts to elongated spatial tracks or linear features (e.g., river networks, shelf breaks).
+$$
+c_i^* = \frac{\int_{V_i} x \, \rho(x) \, dx}{\int_{V_i} \rho(x) \, dx},
+$$
 
-#### Hierarchical Voronoi Tessellation (`:hvt`)
-Combines $k$-means spatial initialization with iterative Lloyd refinement and adaptive cell splitting. When a Voronoi cell contains more than `max_points` observations after centroid stabilization, the cell is split into two child seeds placed along its local dispersion axis:
-$$c_{\text{new}, 1} = \bar{x}_{\text{cluster}} \times 0.99, \quad c_{\text{new}, 2} = \bar{x}_{\text{cluster}} \times 1.01$$
+where $\rho$ is a sampling density over the domain. For uniform density $\rho(x) \equiv 1$ this is the geometric centroid. CVTs minimize the quantization energy
 
-#### Agglomerative Voronoi Tessellation (`:avt`)
-Bottom-up hierarchical clustering method. It begins in an over-partitioned state ($S_{\text{init}} = 2 \cdot \text{target\_units}$) and iteratively merges the smallest, underpopulated, or constraint-violating polygon into its nearest neighbor:
-$$c_{\text{merged}} = \frac{n_i c_i + n_j c_j}{n_i + n_j}$$
-where $j = \arg\min_{k \ne i} \|c_i - c_k\|^2$. Merging continues until all remaining units satisfy `min_points`, `min_time_slices`, and `min_area` constraints.
+$$
+\mathcal{E}(C, \mathcal{V}) = \sum_{i=1}^S \int_{V_i} \lVert x - c_i \rVert^2 \, dx,
+$$
 
-#### Hexagonal Grid Tessellation (`:hexagonal` / `:hexbin`)
-Hexagonal tessellations partition 2D space into regular honeycombs. Hexagons have optimal geometric properties:
-- **Maximum Area-to-Perimeter Ratio**: Minimizes boundary edge distortion.
-- **Isotropic Neighborhood**: Every interior hexagon shares equidistant boundaries with exactly 6 neighbors, eliminating the diagonal vs. orthogonal distance asymmetry of square grids.
+and Lloyd's relaxation [@Lloyd1982] alternates between constructing the Voronoi diagram and moving each seed to its region centroid. The implementation starts from density-weighted KD-tree samples [@Bentley1975], clips to the domain boundary, computes centroids, and terminates when the mean displacement
 
-```
-           (x, y + R)
-          /          \
-  (x - dx/2, y + R/2) (x + dx/2, y + R/2)
-        |              |
-        |   (x, y)     |  Radius: R
-        |              |  Width:  dx = √3 · R
-  (x - dx/2, y - R/2) (x + dx/2, y - R/2)
-          \          /    Height: dy = 1.5 · R
-           (x, y - R)
-```
+$$
+\delta = \frac{1}{S} \sum_{i=1}^S \lVert c_i^{(t+1)} - c_i^{(t)} \rVert
+$$
 
-Geometry and formulas for regular hexagons with radius $R$ (center to vertex):
-- Area: $A_{\text{hex}} = \frac{3\sqrt{3}}{2} R^2 \approx 2.598 R^2$
-- Target Radius from Target Area: $R = \sqrt{\frac{2 A_{\text{target}}}{3\sqrt{3}}}$
-- Horizontal column spacing: $\Delta x = \sqrt{3} R$
-- Vertical row spacing: $\Delta y = \frac{3}{2} R$
-- Row Offset: Odd rows are shifted horizontally by $\frac{\sqrt{3}}{2} R$.
-- Vertices for cell centered at $(x_c, y_c)$:
-$$v_k = \left( x_c + R \cos\left(\frac{\pi}{6} + \frac{k\pi}{3}\right), \; y_c + R \sin\left(\frac{\pi}{6} + \frac{k\pi}{3}\right) \right), \quad k = 0, \dots, 5$$
+falls below `tolerance` or `max_iter` is reached.
 
-#### Regular Lattice Grid (`:lattice`)
-Square or rectangular raster grid partitioning. Given bounding box $[x_{\min}, x_{\max}] \times [y_{\min}, y_{\max}]$:
-- Cell width $L_x = \frac{x_{\max} - x_{\min}}{\text{cols}}$
-- Cell height $L_y = L_x \times \text{aspect\_ratio}$
-`Tethys` implements analytical $\mathcal{O}(N)$ stencil generation for grid adjacency matrices without geometric intersection overhead.
+### K-means density-balanced Voronoi (`:kvt`)
 
-#### Force-Directed Inferred Spatial Layout (`assign_spatial_units_inferred`)
-When observational data contains an adjacency matrix $W$ but lacks geographic coordinates $(s_x, s_y)$ (such as standard regional benchmark datasets), `assign_spatial_units_inferred` reconstructs continuous coordinates via a force-directed spring layout:
-$$c_i^{(t+1)} = c_i^{(t)} + \eta \left( \frac{1}{|N(i)|} \sum_{j \in N(i)} c_j^{(t)} - c_i^{(t)} \right)$$
-where $\eta$ is the learning rate. Once coordinates stabilize, Voronoi boundaries and a hull geometry are constructed.
+KVT moves seeds toward the empirical mean of the observations in each cell rather than toward the geometric centroid:
 
----
+$$
+c_i^{(t+1)} = (1 - \gamma) c_i^{(t)} + \gamma \left( \frac{1}{|N_i|} \sum_{x_j \in N_i} x_j \right),
+$$
 
-### Spatial Topology, Adjacency Graphs, and BYM2 Scaling
+where $N_i = \{x_j \in \text{Data} \mid \arg\min_k \lVert x_j - c_k \rVert = i\}$ and $\gamma \in (0,1]$ is a damping factor (initial $0.7$, decaying by $0.99$ per iteration). The result is smaller cells where observations are dense and larger cells where they are sparse, keeping point counts per cell balanced.
 
-#### Contiguity Types: Queen vs. Rook
-Spatial adjacency matrices $W \in \{0, 1\}^{S \times S}$ define the neighborhood topology:
-- **Queen Contiguity**: Areas $A_i$ and $A_j$ are neighbors ($W_{ij} = 1$) if they share at least one boundary point or edge ($\partial A_i \cap \partial A_j \ne \emptyset$).
-- **Rook Contiguity**: Areas $A_i$ and $A_j$ are neighbors if they share a boundary linear edge of non-zero length ($\operatorname{length}(\partial A_i \cap \partial A_j) > 0$).
+### Quadtree Voronoi (`:qvt`)
 
-#### Disconnected Components and Island Bridging (`ensure_connected!`)
-Spatial models (such as ICAR or BYM2) require a connected spatial graph $\mathcal{G}$ to ensure an identifiable singular precision matrix with a single rank-deficiency of 1. If physical geography (e.g., islands, isolated banks) creates $K > 1$ disjoint components:
-- Calculate the geometric center of each connected component.
-- Use a 2D KD-Tree to search for the closest pair of components.
-- Connect the closest node pair $(u, v)$ across the two components with a mutual edge:
-$$(u^*, v^*) = \arg\min_{u \in C_a, v \in C_b} \|c_u - c_v\|_2^2$$
-This guarantees a connected graph with minimal perturbation to the graph topology.
+A hierarchical space-partitioning method that recursively subdivides a region into four quadrants at the bivariate medians
 
-#### BYM2 Spectral Scaling Factor ($\tau$)
-The BYM2 model (Riebler et al., 2016) decomposes spatial random effects into an unstructured white-noise effect ($v$) and a structured intrinsic GMRF ($u$):
-$$\theta_s = \sigma_s \left( \sqrt{1 - \rho} \cdot v_s + \sqrt{\rho / \tau} \cdot u_s \right)$$
-where $u \sim \operatorname{ICAR}(W)$ with singular precision matrix $Q = \operatorname{diag}(W \mathbf{1}) - W$. To place the structured component on the same variance scale as the unstructured component (making $\rho \in [0, 1]$ interpretable as the proportion of variance explained by spatial structure), the scaling factor $\tau$ is computed from the non-zero eigenvalues $\lambda_1, \dots, \lambda_{S-1}$ of $Q$:
-$$\tau = \exp\left( -\frac{1}{S-1} \sum_{i=1}^{S-1} \ln \lambda_i \right)$$
-In `Tethys`, this is computed via `scaling_factor_bym2(W)`:
+$$
+\tilde{x} = \operatorname{median}(\{x_j \mid x_j \in R\}), \qquad
+\tilde{y} = \operatorname{median}(\{y_j \mid y_j \in R\}),
+$$
+
+continuing on regions exceeding `min_points` until `target_units` or a coefficient-of-variation threshold is reached.
+
+### Binary Voronoi (`:bvt`)
+
+Recursive bisection along the principal axis of maximum variance:
+
+$$
+d^* = \arg\max_{d \in \{x, y\}} \operatorname{Var}(p_d \mid p \in R),
+$$
+
+$$
+R_{\mathrm{left}} = \{p \in R \mid p_{d^*} \le \operatorname{median}(p_{d^*})\},
+\qquad
+R_{\mathrm{right}} = \{p \in R \mid p_{d^*} > \operatorname{median}(p_{d^*})\}.
+$$
+
+The method is fast, insensitive to anisotropic coordinate scaling, and adapts to elongated features such as river networks or shelf breaks.
+
+### Hierarchical Voronoi (`:hvt`)
+
+Combines $k$-means initialization, Lloyd refinement, and adaptive splitting. A cell holding more than `max_points` observations after stabilization is split into two child seeds along its local dispersion axis:
+
+$$
+c_{\mathrm{new},1} = \bar{x}_{\mathrm{cluster}} \times 0.99, \qquad
+c_{\mathrm{new},2} = \bar{x}_{\mathrm{cluster}} \times 1.01.
+$$
+
+### Agglomerative Voronoi (`:avt`)
+
+A bottom-up method that starts over-partitioned at $S_{\mathrm{init}} = 2 \cdot \text{target\_units}$ and merges the smallest, underpopulated, or constraint-violating polygon into its nearest neighbour:
+
+$$
+c_{\mathrm{merged}} = \frac{n_i c_i + n_j c_j}{n_i + n_j},
+\qquad j = \arg\min_{k \ne i} \lVert c_i - c_k \rVert^2.
+$$
+
+Merging continues until every unit satisfies `min_points`, `min_time_slices`, and `min_area`. This is the default method.
+
+### Hexagonal grid (`:hexagonal` / `:hexbin`)
+
+Hexagonal tessellations partition the plane into regular honeycombs [@Sahr2003]. Interior hexagons have six equidistant neighbours, eliminating the diagonal-versus-orthogonal asymmetry of square grids, and the honeycomb maximizes area-to-perimeter ratio. For circumradius $R$ (centre to vertex):
+
+- area $A_{\mathrm{hex}} = \frac{3\sqrt{3}}{2} R^2$;
+- target radius from target area $R = \sqrt{2 A_{\mathrm{target}} / (3\sqrt{3})}$;
+- column spacing $\Delta x = \sqrt{3} R$;
+- row spacing $\Delta y = \frac{3}{2} R$;
+- odd rows offset by $\frac{\sqrt{3}}{2} R$;
+- vertices $v_k = \left(x_c + R\cos\left(\frac{\pi}{6} + \frac{k\pi}{3}\right), \; y_c + R\sin\left(\frac{\pi}{6} + \frac{k\pi}{3}\right)\right)$, $k = 0, \dots, 5$.
+
+`build_hex_mesh` extends the construction to geographic coordinates: it projects observations to a local tangent plane in kilometres, lays out a flat-topped hex grid with adjacency threshold $\sqrt{3} r \times 1.05$, symmetrizes $W$, and back-projects vertices and centroids to longitude/latitude. The returned named tuple contains `centroids_km`, `centroids_lonlat`, `polygons_km`, `polygons_lonlat`, `n_units`, `W`, `radius_km`, `areas_km2`, and the projection origin.
+
+![A regular hexagonal mesh constructed over a $1^\circ \times 1.5^\circ$ window with a 22 km cell size, showing the areal units and the six-neighbour adjacency graph.](media/fig_hex_mesh.png){#fig_hexmesh width=75%}
+
+### Regular lattice (`:lattice`)
+
+Square or rectangular raster partitioning. For a bounding box $[x_{\min}, x_{\max}] \times [y_{\min}, y_{\max}]$:
+
+- cell width $L_x = (x_{\max} - x_{\min}) / \mathrm{cols}$;
+- cell height $L_y = L_x \times \mathrm{aspect\_ratio}$.
+
+Adjacency is generated analytically in $\mathcal{O}(N)$ from the stencil, with no geometric intersection.
+
+### Force-directed inferred layout
+
+When data provide an adjacency matrix $W$ but no coordinates, `assign_spatial_units_inferred` reconstructs a layout by spring relaxation:
+
+$$
+c_i^{(t+1)} = c_i^{(t)} + \eta \left( \frac{1}{|N(i)|} \sum_{j \in N(i)} c_j^{(t)} - c_i^{(t)} \right),
+$$
+
+where $\eta$ is the learning rate. Voronoi boundaries and a hull are constructed once the coordinates stabilize.
+
+![Comparison of three tessellation strategies on a clustered survey of 160 synthetic stations: hexagonal cells, centroidal Voronoi cells after Lloyd relaxation, and K-means density-balanced Voronoi cells. Red markers are unit centroids.](media/fig_tessellations.png){#fig_tess width=100%}
+
+## Graph topology and BYM2 scaling
+
+### Contiguity
+
+For an adjacency matrix $W \in \{0,1\}^{S \times S}$:
+
+- queen contiguity sets $W_{ij} = 1$ when areas $A_i$ and $A_j$ share at least one boundary point;
+- rook contiguity requires a shared boundary edge of non-zero length.
+
+### Connectivity and island bridging
+
+ICAR and BYM2 models require a connected graph so that the precision matrix has a single rank deficiency. When geography creates $K > 1$ components, `ensure_connected!` computes each component's centre, searches for the closest pair with a 2D KD-tree, and adds a mutual edge:
+
+$$
+(u^*, v^*) = \arg\min_{u \in C_a, \, v \in C_b} \lVert c_u - c_v \rVert_2^2.
+$$
+
+### BYM2 scaling
+
+The BYM2 model decomposes a spatial random effect into unstructured noise $v$ and a structured intrinsic GMRF $u$ [@Riebler2016]:
+
+$$
+\theta_s = \sigma_s \left( \sqrt{1 - \rho} \, v_s + \sqrt{\rho / \tau} \, u_s \right),
+$$
+
+where $\sigma_s$ is the marginal standard deviation of the total effect, $\rho \in [0,1]$ is the proportion of that variance assigned to spatial structure, and $u \sim \mathrm{ICAR}(W)$ has singular precision $Q = \operatorname{diag}(W \mathbf{1}) - W$. To put the structured component on the same variance scale as the unstructured one, so that $\rho \in [0,1]$ is interpretable as the proportion of variance explained by spatial structure, the scaling factor is the geometric mean of the non-zero eigenvalues $\lambda_1, \dots, \lambda_{S-1}$ of $Q$:
+
+$$
+\tau = \exp\left( -\frac{1}{S-1} \sum_{i=1}^{S-1} \ln \lambda_i \right).
+$$
+
 ```julia
 tau = scaling_factor_bym2(W)
 ```
 
-#### Spatial Weighting Transformations (`spatial_weights_matrix`)
-Standardized spatial econometric weighting schemes via `spatial_weights_matrix(W; style=...)`:
-- **`:binary`**: Unweighted symmetric adjacency $W_{ij} \in \{0, 1\}$ for ICAR and BYM2 priors.
-- **`:row_standardized`**: Row-normalized $W_{ij}^* = W_{ij} / \sum_k W_{ik}$ where row sums equal 1, representing spatial moving averages in SAR/SEM models ($W y$).
-- **`:variance_stabilized`**: $W_{ij}^* = W_{ij} / \sqrt{\sum_k W_{ik}}$ to stabilize variance across units with unequal neighbor counts.
+The implementation constructs $Q$, computes its symmetric eigenvalues, discards values below $10^{-12}$, and returns $\exp(-\text{mean}(\log \lambda))$, with a fallback of $1.0$ when no non-zero eigenvalue remains.
 
----
+![The ICAR precision spectrum for the kNN graph of the synthetic survey, with the BYM2 scaling factor shown as the geometric mean. The single zero eigenvalue corresponds to the constant null space of the intrinsic GMRF.](media/fig_bym2_spectrum.png){#fig_bym2 width=75%}
 
-### Partitioning Options and Return Value Specification
+### Weighting schemes
 
-`assign_spatial_units` provides granular controls over polygon dimensions, unit counts, and convergence thresholds:
+`spatial_weights_matrix(W; style = ...)` provides standard spatial econometric schemes:
 
-| Option | Type | Default | Relevant Methods | Statistical & Mathematical Implications |
+- `:binary`: unweighted symmetric adjacency, $W_{ij} \in \{0,1\}$, for ICAR and BYM2;
+- `:row_standardized`: $W_{ij}^* = W_{ij} / \sum_k W_{ik}$, a spatial moving average for SAR and SEM models;
+- `:variance_stabilized`: $W_{ij}^* = W_{ij} / \sqrt{\sum_k W_{ik}}$, equalizing variance across units with unequal neighbour counts.
+
+The same function has a coordinate method that constructs $W$ from a kNN or radius graph before applying the style.
+
+![Areal units, centroids, and a four-nearest-neighbour adjacency graph for the synthetic survey. The title reports the BYM2 scaling factor of the graph.](media/fig_spatial_graph.png){#fig_graph width=75%}
+
+## Options and return values
+
+`assign_spatial_units` controls polygon dimensions, unit counts, and convergence thresholds.
+
+| Option | Type | Default | Methods | Implication |
 | :--- | :--- | :--- | :--- | :--- |
-| `area_method` | `Symbol` | `:avt` | All | Selects algorithm (`:avt`, `:cvt`, `:kvt`, `:qvt`, `:bvt`, `:hvt`, `:hexagonal`, `:lattice`). Determines whether partitioning is geometric, density-adaptive, or regular grid. |
-| `target_units` | `Integer` | `10` | All | Desired number of spatial partitions $S$. Controls model resolution: larger $S$ captures fine-scale heterogeneity but increases parameter count and computation. |
-| `exact_units` | `Bool` | `false` | All | When `true`, strictly guarantees *exactly* `target_units` final polygons via deterministic post-clipping bisection (if $K < S$) or adjacent-pair union merging (if $K > S$). |
-| `target_area` | `Real` | `nothing` | All | Desired mean area per polygon in coordinate units. Automatically computes `target_units = max(1, round(total_area / target_area))` and scales hexagon radius $R = \sqrt{\frac{2 A}{3\sqrt{3}}}$ or lattice side length $L = \sqrt{A}$. |
-| `min_area` | `Real` | `0.0` | All | Minimum allowed polygon surface area. Prevents tiny boundary fragments/slivers generated during polygon clipping from skewing spatial statistics. |
-| `max_area` | `Real` | `Inf` | All | Maximum allowed polygon surface area. In hierarchical methods, forces subdivision of large rural/unpopulated cells. |
-| `min_points` | `Integer` | `1` | `:avt`, `:kvt`, `:qvt`, `:bvt`, `:hvt` | Minimum observations per polygon. Setting `min_points > 1` prevents unobserved or sparse units that produce poorly identified random intercepts. |
-| `max_points` | `Integer` | `length(s_x)` | `:qvt`, `:bvt`, `:hvt` | Maximum observations per polygon. In tree methods, triggers child splitting when a cluster exceeds this threshold. |
-| `min_time_slices` | `Integer` | `1` | `:avt`, `:kvt`, `:bvt` | Minimum unique time points required in each polygon. Essential for spatiotemporal models so each spatial unit has time series depth. |
-| `t_idx` | `Vector{Int}` | `ones(...)` | `:avt`, `:kvt`, `:bvt` | Vector of observation time stamps passed to spatial partitioning to evaluate `min_time_slices`. |
-| `tolerance` | `Real` | `0.1` | `:cvt`, `:kvt`, `:avt`, `:hvt` | Centroid displacement tolerance $\delta$. Smaller values produce stricter geometric convergence at the cost of additional iterations. |
-| `buffer_dist` | `Real` | `0.5` | Voronoi methods | Distance to expand the convex hull boundary. Ensures peripheral data points do not lie outside clipped polygon boundaries. |
-| `merge_small_polygons` | `Bool` | `false` | All | Automatically merges polygons with $\text{area} < \text{min\_area}$ into their neighbor sharing the longest boundary edge using `LibGEOS.union`. |
-| `prune_empty` | `Bool` | `false` | All | Drops spatial units containing 0 data points and updates the graph and $W$ matrix. Reduces model dimension to active units only. |
-| `radius` | `Real` | `nothing` | `:hexagonal` | Explicit hexagon radius $R$. Direct control over honeycomb cell resolution. |
-| `length_scale` | `Real` | `nothing` | `:lattice` | Explicit square cell side length $L$. Direct control over raster cell resolution. |
-| `grid_resolution` | `Int` or `(Int, Int)` | `nothing` | `:lattice` | Explicit $(rows, cols)$ or $N \times N$ tiling for regular grids. |
-| `aspect_ratio` | `Real` | `1.0` | `:lattice` | Cell aspect ratio $L_y / L_x$. Accommodates non-square geographic bounding boxes without cell distortion. |
-| `input_polygons` | `Vector` | `nothing` | Custom | User-supplied custom geometries (e.g. GeoJSON, or Shapefile via `load_shapefile_to_libgeos` after `using Shapefile` to activate `TethysShapefileExt`). Bypasses automatic tessellation while constructing centroids, boundaries, and graph topology. |
-| `geom_hull` | `LibGEOS.Geometry` | `nothing` | All | Custom boundary clipping polygon (e.g. administrative boundary, coastline). |
+| `area_method` | `Symbol` | `:avt` | all | Algorithm selection; geometric, density-adaptive, or regular grid. |
+| `target_units` | `Integer` | `10` | all | Desired number of partitions $S$. |
+| `exact_units` | `Bool` | `false` | all | Enforce exactly `target_units` by bisection or merging. |
+| `target_area` | `Real` | `nothing` | all | Mean area per polygon; derives `target_units` and cell scale. |
+| `min_area` | `Real` | `0.0` | all | Minimum polygon area, suppressing boundary slivers. |
+| `max_area` | `Real` | `Inf` | all | Maximum polygon area. |
+| `min_points` | `Integer` | `1` | `:avt`, `:kvt`, `:qvt`, `:bvt`, `:hvt` | Minimum observations per polygon. |
+| `max_points` | `Integer` | `length(s_x)` | `:qvt`, `:bvt`, `:hvt` | Split threshold for tree methods. |
+| `min_time_slices` | `Integer` | `1` | `:avt`, `:kvt`, `:bvt` | Minimum unique time points per unit. |
+| `t_idx` | `Vector{Int}` | ones | `:avt`, `:kvt`, `:bvt` | Time stamps used to evaluate `min_time_slices`. |
+| `tolerance` | `Real` | `0.1` | `:cvt`, `:kvt`, `:avt`, `:hvt` | Centroid displacement tolerance. |
+| `buffer_dist` | `Real` | `0.5` | Voronoi | Hull expansion so peripheral points remain inside. |
+| `merge_small_polygons` | `Bool` | `false` | all | Merge polygons below `min_area` into the longest-boundary neighbour. |
+| `prune_empty` | `Bool` | `false` | all | Drop units with zero points and update $W$. |
+| `radius` | `Real` | `nothing` | `:hexagonal` | Explicit hexagon circumradius. |
+| `length_scale` | `Real` | `nothing` | `:lattice` | Explicit square side length. |
+| `grid_resolution` | `Int` or `(Int, Int)` | `nothing` | `:lattice` | Explicit tiling. |
+| `aspect_ratio` | `Real` | `1.0` | `:lattice` | Cell aspect ratio $L_y / L_x$. |
+| `input_polygons` | `Vector` | `nothing` | custom | User-supplied geometries; bypasses tessellation. |
+| `geom_hull` | `LibGEOS.Geometry` | `nothing` | all | Custom clipping boundary. |
 
-- **`point_in_polygon(x, y, poly)` / `polygons_intersect(poly1, poly2)`**: Planar ray-casting containment for coordinate rings or ring collections, `LibGEOS.AbstractGeometry` containment, and LibGEOS polygon intersection predicates.
+The returned `NamedTuple` contains `centroids`, `polygons`, `adjacency_edges`, `graph`, `W`, `hull_coords`, `s_idx` (observation-to-unit map), `s_x`, `s_y`, `s_vals`, `areas`, `point_counts`, `n_units`, `metrics` (density and area summaries), and `termination_reason`.
 
-#### Return Value Structure
-The output of `assign_spatial_units` is a unified `NamedTuple`:
-- `centroids`: `Vector{Tuple{Float64, Float64}}` of unit centroids.
-- `polygons`: `Vector{Vector{Tuple{Float64, Float64}}}` of closed polygon boundary vertices.
-- `adjacency_edges`: `Vector{Tuple{Tuple, Tuple}}` of centroid pairs sharing an edge.
-- `graph`: `Graphs.SimpleGraph` spatial topology object.
-- `W`: $S \times S$ sparse adjacency matrix.
-- `hull_coords`: Bounding envelope / clipping hull coordinates.
-- `s_idx`: `Vector{Int}` (length $N$) mapping observations to unit index $1:S$.
-- `s_x`, `s_y`: Original coordinate vectors.
-- `s_vals`: Vector of unique spatial unit labels ($1:S$).
-- `areas`: `Vector{Float64}` of individual polygon surface areas.
-- `point_counts`: `Vector{Int}` of observation counts per polygon.
-- `n_units`: Total number of spatial units $S$.
-- `metrics`: `NamedTuple` containing `mean_density`, `sd_density`, `cv_density`, `min_density`, `max_density`, `mean_area`, `sd_area`, `cv_area`, `min_area`, `max_area`, and `total_area`.
-- `termination_reason`: Diagnostic string indicating algorithm stopping condition.
+## Temporal discretization
 
----
+`discretize_data` partitions a continuous 1D variable into $K$ intervals:
 
-### Temporal and Spatiotemporal Discretization
+- `"quantile"`: breaks at empirical quantiles $q_k = F_X^{-1}(k/K)$, balancing counts and resisting heavy tails;
+- `"regular"`: equal-width bins $\Delta x = (\max X - \min X)/K$;
+- `"quantile_regular"`: equal-width bins between quantiles $[\alpha, 1-\alpha]$, default $[0.025, 0.975]$, so outliers do not stretch the outer bins;
+- `"kmeans"`: 1D $k$-means, minimizing within-bin variance;
+- `"jenks"`: Jenks natural breaks, maximizing goodness of variance fit [@Jenks1967];
+- `"provided"`: explicit break points.
 
-#### Discretization Methods (`discretize_data`)
-The `discretize_data` function partitions continuous 1D variables (such as time $t$, covariates, or coordinates) into $K$ categorical intervals:
-- **`"quantile"`**: Bins defined by empirical quantiles $q_k = F_X^{-1}(k/K)$. Guarantees balanced observation counts per bin and is insensitive to heavy-tailed distributions.
-- **`"regular"`**: Equal-width bins $\Delta x = \frac{\max(X) - \min(X)}{K}$. Standard uniform time intervals (e.g., calendar years, fixed time steps).
-- **`"quantile_regular"`**: Equal-width bins between quantiles $[\alpha, 1-\alpha]$ (default: $[0.025, 0.975]$). Prevents extreme temporal outliers from over-extending outer bin widths.
-- **`"kmeans"`**: 1D $k$-means clustering minimizing within-bin variance $\sum_k \sum_{x \in B_k} (x - \mu_k)^2$. Natural clustering for irregularly sampled temporal data.
-- **`"jenks"`**: Jenks Natural Breaks optimization maximizing Goodness of Variance Fit (GVF). Optimal classification for multimodal distributions with distinct regimes.
-- **`"provided"`**: Explicit user-supplied break points `brks`. Predefined regulatory, seasonal, or administrative thresholds.
+The function returns `(idx, brks, mids, N_cat)` and raises a `DomainError` when a value lies outside the break range rather than silently assigning it to an endpoint. Time-slice intensity diagnostics further use Gaussian kernel density estimation with Silverman bandwidths [@Silverman1986] through `estimate_local_kde_with_extrapolation`.
 
-#### Unified Spatiotemporal Indexing (`assign_spatiotemporal_units`)
-For spatiotemporal models with spatiotemporal interaction terms (e.g. Type I–IV interaction models, Knorr-Held 2000), `assign_spatiotemporal_units` synchronizes spatial areal unit indices $s \in \{1, \dots, S\}$ and temporal intervals $t \in \{1, \dots, T\}$ into a single joint index $st \in \{1, \dots, S \cdot T\}$:
-$$st = (t - 1) \cdot S + s$$
+![Temporal discretization of a bimodal sample into five categories by quantile, Jenks natural breaks, and one-dimensional k-means. Dashed lines mark interior breaks; the three methods differ in how they allocate width to the dense and sparse regions.](media/fig_temporal_bins.png){#fig_temporal width=70%}
+
+## Spatiotemporal indexing
+
+`assign_spatiotemporal_units` synchronizes spatial unit indices $s \in \{1,\dots,S\}$ and temporal intervals $t \in \{1,\dots,T\}$ into a joint index for space-time interaction models such as the Knorr-Held types [@KnorrHeld2000]:
+
+$$
+st = (t - 1) \cdot S + s.
+$$
 
 ```julia
-st_res = assign_spatiotemporal_units(df; 
-    space_x = :lon, 
-    space_y = :lat, 
-    time_var = :year, 
-    area_method = :hexagonal, 
-    target_units = 20, 
+st_res = assign_spatiotemporal_units(df;
+    space_x = :lon,
+    space_y = :lat,
+    time_var = :year,
+    area_method = :hexagonal,
+    target_units = 20,
     time_method = "unique"
 )
 ```
-Returns:
-- `au_spatial`: Spatial areal units object.
-- `au_temporal`: Temporal units object.
-- `s_idx`, `t_idx`, `st_idx`: Vectors of assignments for each observation.
-- `S`, `T`, `ST`: Dimensional scalars ($S$, $T$, $S \times T$).
-- `W_spatial`: Spatial adjacency matrix.
-- `scaling_factor_spatial`: BYM2 precision scaling factor ($\tau$).
 
-#### Spatial Block Cross-Validation (`spatial_block_cv`)
-Random $k$-fold cross-validation produces overoptimistic predictive performance on spatial data due to spatial autocorrelation between adjacent training and test points (Roberts et al., 2017). `spatial_block_cv` partitions the domain into $K$ spatially disjoint blocks:
-- **`:kmeans`**: Partitions coordinate space via $k$-means clustering into $K$ compact geographical folds.
-- **`:grid`**: Partitions the bounding box into a regular grid and assigns checkerboard fold IDs.
+The result carries `au_spatial`, `au_temporal`, `s_idx`, `t_idx`, `st_idx`, `S`, `T`, `ST`, `W_spatial`, and `scaling_factor_spatial`.
+
+## Spatial block cross-validation
+
+Random $k$-fold cross-validation overestimates predictive performance on spatial data because adjacent training and test points are autocorrelated [@Roberts2017]. `spatial_block_cv` assigns folds that are spatially disjoint:
+
+- `:kmeans`: $k$-means clustering of coordinates into compact folds;
+- `:grid`: a regular grid over the bounding box with checkerboard fold assignment.
 
 ```julia
 folds = spatial_block_cv(df.lon, df.lat; n_folds = 5, method = :kmeans)
 ```
 
----
+## Cross-mesh transfer operators
 
-### Cross-Mesh Topological Resharding and Spatial Transfer Operators
+Multi-tiered workflows often compare sources at different resolutions: a sediment grab network with $N_{\mathrm{src}} = 25$ units and a management mesh with $N_{\mathrm{dest}} = 80$ units, for example. `compute_network_transfer_matrix` constructs a linear operator $P \in \mathbb{R}^{N_{\mathrm{dest}} \times N_{\mathrm{src}}}$ between irregular tessellations.
 
-In multi-tiered workflows, data sources at different physical layers often possess disparate spatial densities and resolutions. For example, sediment grab stations may form an areal graph $G_{\text{src}} = (V_{\text{src}}, W_{\text{src}})$ with $N_{\text{src}} = 25$ units, whereas final population assessments require predictions on a fine-scale management mesh $G_{\text{dest}} = (V_{\text{dest}}, W_{\text{dest}})$ with $N_{\text{dest}} = 80$ units.
+For destination polygon $B_j$ and source polygon $A_i$, the area-weighted transfer weight is
 
-`Tethys` provides linear transfer operators $P \in \mathbb{R}^{N_{\text{dest}} \times N_{\text{src}}}$ to map spatial fields between irregular polygonal tessellations:
+$$
+P_{j,i} = \frac{\operatorname{Area}(B_j \cap A_i)}{\operatorname{Area}(B_j)},
+\qquad \sum_{i=1}^{N_{\mathrm{src}}} P_{j,i} = 1,
+$$
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        CROSS-MESH GEOMETRIC TRANSFER OPERATOR                          │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│  Source Mesh A (A_1, ..., A_m) ──► Latent Field u_src or Samples U_src [N_src × S]     │
-│                                           │                                            │
-│                 Transfer Matrix P: P_ji = Area(B_j ∩ A_i) / Area(B_j)                  │
-│                                           │                                            │
-│  Destination Mesh B (B_1, ..., B_n) ◄─────┴── u_dest = P × u_src                       │
-│                                               U_dest = P × U_src                       │
-└────────────────────────────────────────────────────────────────────────────────────────┘
-```
+computed with `LibGEOS.intersection` over all intersecting polygon pairs. When polygons are unavailable, or when the method is requested explicitly, inverse-distance weighting is used:
 
-#### Transfer Formulations
-- **Area-Weighted Polygon Intersection (`method = :area_weighted`)**:
-  For destination polygon $B_j$ and source polygon $A_i$, the transfer weight represents the fraction of $B_j$'s area overlapping $A_i$:
-  $$P_{j, i} = \frac{\text{Area}(B_j \cap A_i)}{\text{Area}(B_j)}, \quad \sum_{i=1}^{N_{\text{src}}} P_{j, i} = 1$$
-  Computed geometrically via `LibGEOS.intersection` across all intersecting polygon pairs.
-- **Gaussian Kernel Spatial Decay (`method = :gaussian_kernel`)**:
-  Transfer weights decay smoothly as a Gaussian function of Euclidean distance between unit centroids:
-  $$\tilde{P}_{j, i} = \exp\left(-\frac{\|\mathbf{c}_{\text{dest}, j} - \mathbf{c}_{\text{src}, i}\|^2}{2 h^2}\right), \quad P_{j, i} = \frac{\tilde{P}_{j, i}}{\sum_{k=1}^{N_{\text{src}}} \tilde{P}_{j, k}}$$
-  where $h$ is the spatial bandwidth parameter (defaults to mean nearest-neighbor distance).
-- **Inverse Distance Weighting (`method = :inverse_distance`)**:
-  $$\tilde{P}_{j, i} = \frac{1}{(\|\mathbf{c}_{\text{dest}, j} - \mathbf{c}_{\text{src}, i}\| + \epsilon)^p}, \quad P_{j, i} = \frac{\tilde{P}_{j, i}}{\sum_{k=1}^{N_{\text{src}}} \tilde{P}_{j, k}}$$
+$$
+\tilde{P}_{j,i} = \frac{1}{(\lVert c_{\mathrm{dest},j} - c_{\mathrm{src},i} \rVert + \epsilon)^p},
+\qquad
+P_{j,i} = \frac{\tilde{P}_{j,i}}{\sum_{k=1}^{N_{\mathrm{src}}} \tilde{P}_{j,k}}.
+$$
 
-#### Sample Matrix vs. Moment Resharding
-- **Full Monte Carlo Mode (`mode = :samples`)**: When downstream likelihoods are non-Gaussian (e.g., Gamma, Negative Binomial, Hurdle), resharding the raw $N_{\text{src}} \times S$ posterior sample matrix preserves higher-order moments, skewness, and multi-modal distributions:
-$$\mathbf{U}_{\text{dest}} = \mathbf{P} \mathbf{U}_{\text{src}} \in \mathbb{R}^{N_{\text{dest}} \times S}$$
-- **Moments Mode (`mode = :moments`)**: Reshards the posterior mean vector and variance vector directly:
-$$\mathbf{u}_{\text{dest}} = \mathbf{P} \mathbf{u}_{\text{src}}, \quad \boldsymbol{\sigma}^2_{\text{dest}} = \mathbf{P} \boldsymbol{\sigma}^2_{\text{src}}$$
+A Gaussian kernel variant with bandwidth $h$ has the same normalization:
 
----
+$$
+\tilde{P}_{j,i} = \exp\left(-\frac{\lVert c_{\mathrm{dest},j} - c_{\mathrm{src},i} \rVert^2}{2h^2}\right).
+$$
 
-### Modeling Considerations and Best Practices
+Two resharding modes are supported. The full Monte Carlo mode applies the operator to an $N_{\mathrm{src}} \times M$ posterior sample matrix,
 
-- **Projected Coordinate Reference Systems (CRS)**: All geometric calculations (Euclidean distance, Shoelace polygon area) assume planar Cartesian coordinates (e.g., UTM or local projected meters/kilometers). Longitude/latitude degrees should be projected to a suitable planar CRS prior to partitioning to avoid high-latitude distortion.
-- **Modifiable Areal Unit Problem (MAUP)**: Aggregating point data into discrete polygons involves scale and zoning effects (Openshaw, 1984; Fotheringham & Wong, 1991). Sensitivity analysis should be performed by fitting models across multiple resolutions (`target_units = 15`, `target_units = 30`, `target_units = 60`) or comparing `:hexagonal` vs. `:cvt`.
-- **Graph Connectivity**: BYM2 and ICAR spatial random effects require connected spatial graphs. `ensure_connected!` automatically bridges disconnected islands to prevent precision matrix singularity.
-- **Computational Complexity**: Point assignment and Lloyd relaxation use `NearestNeighbors.KDTree`, scaling at $\mathcal{O}(N \log S)$. Tessellation of up to $10^6$ points across hundreds of areal units executes in seconds.
+$$
+\mathbf{U}_{\mathrm{dest}} = \mathbf{P} \mathbf{U}_{\mathrm{src}} \in \mathbb{R}^{N_{\mathrm{dest}} \times M},
+$$
 
----
+which preserves skewness and multimodality for non-Gaussian likelihoods. The moments mode transfers the mean and variance vectors directly:
 
-## Dataset Manipulation and Query API
+$$
+\mathbf{u}_{\mathrm{dest}} = \mathbf{P} \mathbf{u}_{\mathrm{src}},
+\qquad
+\boldsymbol{\sigma}^2_{\mathrm{dest}} = \mathbf{P} \boldsymbol{\sigma}^2_{\mathrm{src}}.
+$$
 
-`Tethys.jl` exposes functional verbs for operating on geospatial data cubes:
+![Transfer of a smooth latent field from a six-unit centroidal Voronoi source mesh to a 32-unit hexagonal destination mesh using the area-weighted operator.](media/fig_transfer_operator.png){#fig_transfer width=95%}
 
-### API Functions
-- **`load_dataset(uri; backend, cache_dir, bounds)`**: Opens a local dataset or acquires it through a registered source provider.
-- **`save_dataset(path, ds; backend, overwrite)`**: Persists a `TethysDataset` to the chosen storage backend (`:zarr`, `:ncdatasets`, `:geoparquet`, `:arrow`).
-- **`write_data(uri_or_storage, [group,] data; backend, overwrite)` / `read_data(uri_or_storage, [group]; backend)`**: Persists and reconstructs `TethysDataset`, nested `Dict`, `NamedTuple`, `DataFrame`, N-D `Array`, and ragged `Vector{Vector{<:Real}}` structures, selecting the optimal backend automatically when omitted.
-- **`slice_dataset(ds; lon, lat, time, depth)`**: Extracts orthogonal hyperslabs bounded by coordinate intervals.
-- **`sample_dataset(ds, variables; lon, lat, time)`**: Samples values at point coordinates using bilinear spatial interpolation.
-- **`regrid_dataset(ds, target_grid)`**: Remaps fields onto target spatial coordinates using bilinear or conservative remapping.
-- **`join_datasets(datasets; on)`**: Joins datasets along shared coordinate dimensions.
-- **`aggregate_dataset(ds, dim; func)`**: Reduces data cubes along a specified axis using summary statistics (`mean`, `sum`, `maximum`).
+## Modelling considerations
+
+- Projected CRS: Euclidean distance and shoelace area assume planar coordinates. Longitude/latitude degrees should be projected to UTM or local metres/kilometres before partitioning to avoid high-latitude distortion.
+- Modifiable areal unit problem: aggregating points into polygons introduces scale and zoning effects [@Openshaw1984; @Fotheringham1991]. Sensitivity should be checked across several `target_units` values or between `:hexagonal` and `:cvt`.
+- Graph connectivity: BYM2 and ICAR require connected graphs; `ensure_connected!` bridges islands.
+- Computational complexity: point assignment and Lloyd relaxation use KD-trees and scale as $\mathcal{O}(N \log S)$. Tessellating $10^6$ points across hundreds of units executes in seconds.
+
+# Dataset manipulation and query API
+
+Tethys exposes functional verbs over geospatial cubes:
+
+- `load_dataset(uri; backend, cache_dir, bounds)`: open a local dataset or acquire it through a registered source provider.
+- `save_dataset(path, ds; backend, overwrite)`: persist a `TethysDataset`.
+- `write_data(uri_or_storage, [group,] data; backend, overwrite)` and `read_data(...)`: persist and reconstruct datasets, nested containers, tables, N-D arrays, and ragged vectors.
+- `slice_dataset(ds; lon, lat, time, depth)`: extract orthogonal hyperslabs bounded by coordinate intervals.
+- `sample_dataset(ds, variables; lon, lat, time)`: sample values at point coordinates with bilinear spatial interpolation.
+- `sample_profile(ds, variables; lon, lat)`: extract a vertical profile at a station.
+- `sample_timeseries(ds, variables; lon, lat)`: extract a time series at a station.
+- `regrid_dataset(ds, target_grid)` and `regrid_dataset_regular(...)`: remap fields onto target coordinates with bilinear or conservative remapping.
+- `join_datasets(datasets; on)` and `merge_datasets(...)`: join along shared coordinate dimensions.
+- `aggregate_dataset(ds, dim; func)`: reduce along an axis with `mean`, `sum`, `maximum`, and related functions.
+- `index_dataset(...)`: boolean or integer indexing.
+- `dataset_stats`, `variable_stats`, `dataset_summary`: summary metadata.
 
 ```julia
-# Open analytical cube
 ds = load_dataset("lakehouse/silver/regional_cube.zarr"; backend = :zarr)
 
-# Slice geographical bounding box
 shelf_subset = slice_dataset(ds; lon = (-64.0, -58.0), lat = (43.0, 47.0))
 
-# Sample environmental variables at station coordinates
-obs = sample_dataset(shelf_subset, ["temperature", "salinity"]; lon = -62.5, lat = 44.2)
+obs = sample_dataset(shelf_subset, ["temperature", "salinity"];
+                     lon = -62.5, lat = 44.2)
 ```
 
----
+The operations preserve dimension metadata: a sliced dataset retains the coordinate ticks of the retained axes, and a sampled point carries the CRS of its source.
 
-## Metadata Catalog and Run State Management
+# Catalog, provenance, and run state
 
-### `TethysDataCatalog`
-Provides a queryable catalog registry for spatial assets:
-- `register_dataset!(catalog, entry)`: Registers a dataset with spatial bounds, timestamps, and schema definitions.
-- `find_datasets(catalog; name, bbox, time_range)`: Searches registered assets matching spatial and temporal criteria.
-- `export_catalog_to_csv(catalog, file)`: Exports catalog inventory for external reporting.
+`TethysDataCatalog` is a queryable registry for spatial assets:
 
-### Deterministic Run State Invalidation (`purge_run_state`)
-Enforces repeatable modeling pipelines by providing controlled artifact purging:
-- Targets: `:ocean`, `:larval`, `:mesh`, `:bathymetry`, `:cube`, `:all`.
-- Ensures intermediate cache artifacts are removed without deleting raw bronze inputs.
+- `register_dataset!(catalog, entry)` records spatial bounds, timestamps, and schema;
+- `find_datasets(catalog; name, bbox, time_range)` searches by spatial and temporal criteria;
+- `get_dataset`, `update_dataset!`, `unregister_dataset!`, and `publish_dataset!` manage entries;
+- `save_catalog` and `load_catalog!` serialize the registry;
+- `export_catalog_to_csv` supports external reporting.
 
----
+`DatasetEntry` is the record type, and `dataset_location` resolves an entry to a URI.
 
-## Complete End-to-End Workflow Examples
+`purge_run_state` provides deterministic cache invalidation for modelling pipelines. Targets include `:ocean`, `:larval`, `:mesh`, `:bathymetry`, `:cube`, and `:all`. The function identifies intermediate artifacts through `run_state_targets`, asks for confirmation with `confirm_run_state_purge`, and removes only derived artifacts, never raw bronze inputs. `apply_run_state_purge` performs the removal after confirmation.
 
-### Example 1: Spatial Mesh Construction and Lakehouse Persistence
-The following script loads bathymetric observations, builds an adaptive hexagonal discretization mesh, generates the neighborhood topology, computes the BYM2 spectral scaling factor, and stores the processed spatial structure in the lakehouse:
+# End-to-end examples
+
+## Example 1: mesh construction and lakehouse persistence
+
+The following script loads bathymetric observations, builds an adaptive hexagonal mesh, generates the neighbourhood topology, computes the BYM2 scaling factor, packages the result as a `TethysDataset`, and writes it to the silver tier.
 
 ```julia
 using Tethys
 using DataFrames
 
-# Define study region
 study_bbox = (-65.5, -59.5, 42.0, 46.5)
 
-# Generate regular hexagonal discretization mesh
 println("Constructing hexagonal spatial mesh...")
 mesh = build_hex_mesh(study_bbox; cell_size_km = 30.0)
 n_units = length(mesh.centroids_lonlat)
 println("Generated $(n_units) hexagonal areal units.")
 
-# Construct topological spatial adjacency graph
 W_sparse = spatial_weights_matrix(mesh.centroids_lonlat; method = :knn, k = 6)
-
-# Compute BYM2 spectral scaling factor for spatial priors
 tau_scale = scaling_factor_bym2(W_sparse)
 println("Computed BYM2 spectral scaling factor tau = $(round(tau_scale, digits=4))")
 
-# Package into TethysDataset
-d_units = Dimension(name = :unit, size = n_units, coords = 1:n_units, dim_type = DIM_SPATIAL)
+d_units = Dimension(name = :unit, size = n_units, coords = 1:n_units,
+                    dim_type = DIM_SPATIAL)
 centroids_x = [pt[1] for pt in mesh.centroids_lonlat]
 centroids_y = [pt[2] for pt in mesh.centroids_lonlat]
 
@@ -655,19 +794,18 @@ ds_mesh = TethysDataset(;
     attrs = Dict{String, Any}("tau" => tau_scale, "cell_size_km" => 30.0)
 )
 
-# Save processed mesh to lakehouse silver tier
 output_path = "lakehouse/silver/spatial_mesh_30km.zarr"
 save_dataset(output_path, ds_mesh; backend = :zarr, overwrite = true)
 println("Successfully persisted spatial mesh to $(output_path)")
 ```
 
-### Example 2: Cross-Mesh Topological Transfer of Latent Fields
-The following script demonstrates computing the linear transfer operator $P$ to map posterior simulations from a coarse sampling mesh to a fine assessment mesh:
+## Example 2: cross-mesh transfer of latent fields
+
+This example maps posterior simulations from a coarse sampling mesh to a fine assessment mesh.
 
 ```julia
 using Tethys
 
-# Construct coarse and fine spatial partitionings
 au_coarse = assign_spatial_units(df_coarse.lon, df_coarse.lat;
     area_method = :cvt,
     target_units = 20
@@ -678,49 +816,39 @@ au_fine = assign_spatial_units(df_fine.lon, df_fine.lat;
     target_units = 60
 )
 
-# Compute the geometric transfer operator matrix P [N_dest x N_src]
 P = compute_network_transfer_matrix(au_coarse, au_fine; method = :area_weighted)
 
-# Reshard posterior sample matrix (20 units x 500 draws -> 60 units x 500 draws)
 coarse_draws = randn(20, 500)
-fine_results = reshard_spatial_field(coarse_draws, au_coarse, au_fine; mode = :samples)
+fine_draws = P * coarse_draws
 
-println("Resharded fine-mesh posterior dimensions: ", size(fine_results.samples))
+println("Resharded posterior dimensions: ", size(fine_draws))
 ```
 
-### Example 3: Visualization of Discretizations and Adjacency Graphs via TethysPlots
-The following script illustrates publication-grade static visualization and standalone interactive Leaflet GIS dashboard creation using `TethysPlots.jl`:
+## Example 3: visualization through TethysPlots
+
+Publication-grade static maps and interactive Leaflet dashboards are provided by the companion package [@Choi2026TethysPlots].
 
 ```julia
 using Tethys
 using TethysPlots
 
-# Discretize observations into regular hexagonal areal units
 au = assign_spatial_units(obs_df;
-    x = :lon,
-    y = :lat,
+    x = :lon, y = :lat,
     area_method = :hexagonal,
     target_units = 25,
     exact_units = true
 )
 
-# 1. Publication-grade static choropleth
-p_static = plot_partition(au;
-    data = obs_df,
-    x = :lon,
-    y = :lat,
-    title = "Scotian Shelf Hexagonal Lattice"
-)
+p_static = plot_partition(au; title = "Scotian Shelf Hexagonal Lattice")
 
-# 2. Spatial graph adjacency network
 W = spatial_weights_matrix(au.centroids; method = :knn, k = 4)
-p_graph = spatial_graph_plot(au.polygons, W;
-    centroids = au.centroids,
+p_graph = spatial_graph_plot(au.centroids, W;
+    polygons = au.polygons,
     title = "Topological Neighbor Network"
 )
 
-# 3. Interactive Leaflet GIS dashboard
-m_interactive = leaflet_choropleth(au.polygons, [c[1] for c in au.centroids];
+m_interactive = leaflet_choropleth(
+    au.polygons, [c[1] for c in au.centroids];
     title = "Interactive Hexagonal Dashboard",
     colorbar_label = "Longitude Centroid",
     cmap = :viridis
@@ -728,24 +856,11 @@ m_interactive = leaflet_choropleth(au.polygons, [c[1] for c in au.centroids];
 save_html(m_interactive, "shelf_interactive.html")
 ```
 
----
+# Guided walkthrough
 
-## Guided Walkthrough of Core Workflows
+The following walkthrough exercises the core workflows on synthetic data. The full script is reproduced in the repository's `media/` examples and the figures in this paper are drawn from it.
 
-This walkthrough demonstrates the foundational workflows of `Tethys.jl` and its visualization library `TethysPlots.jl`:
-
-- **Multidimensional TethysDataset Architecture**: Axis definitions (`Dimension`), coordinate metadata (`CoordinateSystem`), and dataset wrapping (`TethysArray`, `TethysDataset`).
-- **Spatial Slicing & Vertical Water-Column Profiling**: Bounding-box subsets and point sampling through continuous coordinate fields.
-- **Geodesy & Rotated Oceanographic Velocity Frames**: Forward/inverse map projections (`CoordRefSystems.jl`) and vector transformations to shelf-aligned numerical grid orientations.
-- **Coastal Geometry & Marine Domain Masking**: Topographic ray-casting, coastline containment, and barotropic wave speed capping.
-- **Spatial Partitioning & Tessellation Algorithms**: Comparative analysis of hexagonal honeycombs (`:hexagonal`), Centroidal Voronoi (`:cvt`), and K-Means density balancing (`:kvt`).
-- **Spatial Graph Topology & BYM2 Spectral Scaling**: Neighborhood adjacency matrices, island bridging via KD-tree links (`ensure_connected!`), and spectral scaling factor ($\tau$).
-- **Spatiotemporal Synchronization**: Synchronizing space and time intervals into a unified index ($st = (t - 1) S + s$).
-- **Cross-Mesh Topological Transfer Operators**: Linear transfer matrices ($P_{ji}$) for mapping latent fields between irregular polygonal meshes.
-- **Hierarchical Lakehouse Persistence & Open Nested Formats**: Low-level chunked variable reading/writing with `TethysStorage`, plus unified `write_data` / `read_data` via Hierarchical Zarr and Apache Arrow IPC.
-- **Ecosystem Visualization (`TethysPlots.jl`)**: Static vector choropleths, spatial graph topologies, hydrodynamic flow vectors, and standalone interactive Leaflet GIS dashboards.
-
-### Environment Setup
+## Environment
 
 ```julia
 using Pkg
@@ -764,9 +879,9 @@ using Plots
 default(size = (750, 480), palette = :viridis, legend = false)
 ```
 
-### Multidimensional TethysDataset and 2D Spatial Heatmaps
+## Dataset construction and a 2D heatmap
 
-`TethysDataset` couples numerical tensors with named coordinate axes (`Dimension`) and coordinate reference systems (`CoordinateSystem`). Below, a synthetic 2D bottom temperature field is generated over the Scotian Shelf ($\text{lon} \in [-66^\circ, -58^\circ]$, $\text{lat} \in [42^\circ, 47^\circ]$).
+A synthetic bottom-temperature field is generated over the Scotian Shelf, $\mathrm{lon} \in [-66^\circ, -58^\circ]$, $\mathrm{lat} \in [42^\circ, 47^\circ]$.
 
 ```julia
 lons = collect(range(-66.0, -58.0, length = 50))
@@ -775,7 +890,8 @@ d_lon = Dimension(name = :lon, size = length(lons), coords = lons, dim_type = DI
 d_lat = Dimension(name = :lat, size = length(lats), coords = lats, dim_type = DIM_SPATIAL)
 
 temp_field = [
-    Float32(4.0 + 3.0 * sin((x + 66.0) / 8.0 * π) - 2.5 * ((y - 42.0) / 5.0) + 0.3 * randn())
+    Float32(4.0 + 3.0 * sin((x + 66.0) / 8.0 * π)
+            - 2.5 * ((y - 42.0) / 5.0) + 0.3 * randn())
     for x in lons, y in lats
 ]
 
@@ -783,27 +899,25 @@ crs_wgs84 = CoordinateSystem(crs = "EPSG:4326")
 ga_temp = TethysArray(temp_field; dims = [d_lon, d_lat], crs = crs_wgs84)
 ds_ocean = TethysDataset(
     Dict("temperature" => ga_temp),
-    Dict(:lon => TethysArray(lons; dims = [d_lon]), :lat => TethysArray(lats; dims = [d_lat])),
+    Dict(:lon => TethysArray(lons; dims = [d_lon]),
+         :lat => TethysArray(lats; dims = [d_lat])),
     Dict(:lon => d_lon, :lat => d_lat);
     crs = crs_wgs84
 )
 
-heatmap(
-    lons, lats, temp_field',
+heatmap(lons, lats, temp_field',
     title = "Bottom Temperature Field (°C)",
-    xlabel = "Longitude (°E)",
-    ylabel = "Latitude (°N)",
-    colorbar = true
-)
+    xlabel = "Longitude (°E)", ylabel = "Latitude (°N)", colorbar = true)
 ```
 
-### Spatial Slicing and Vertical Water-Column Profiling
+## Slicing and vertical profiles
 
-`slice_dataset` extracts coordinate hyperslabs, while `sample_dataset` and `sample_profile` query continuous fields at arbitrary station points.
+`slice_dataset` extracts coordinate hyperslabs, while `sample_dataset` and `sample_profile` query continuous fields at station points.
 
 ```julia
 depths = [0.0, 10.0, 25.0, 50.0, 100.0, 200.0, 400.0, 800.0]
-d_depth = Dimension(name = :depth, size = length(depths), coords = depths, dim_type = DIM_SPATIAL)
+d_depth = Dimension(name = :depth, size = length(depths), coords = depths,
+                    dim_type = DIM_SPATIAL)
 
 temp_3d = zeros(Float32, length(lons), length(lats), length(depths))
 for (k, z) in enumerate(depths)
@@ -814,35 +928,32 @@ end
 ga_3d = TethysArray(temp_3d; dims = [d_lon, d_lat, d_depth], crs = crs_wgs84)
 ds_cube = TethysDataset(
     Dict("temperature" => ga_3d),
-    Dict(
-        :lon => TethysArray(lons; dims = [d_lon]),
-        :lat => TethysArray(lats; dims = [d_lat]),
-        :depth => TethysArray(depths; dims = [d_depth])
-    ),
+    Dict(:lon => TethysArray(lons; dims = [d_lon]),
+         :lat => TethysArray(lats; dims = [d_lat]),
+         :depth => TethysArray(depths; dims = [d_depth])),
     Dict(:lon => d_lon, :lat => d_lat, :depth => d_depth);
     crs = crs_wgs84
 )
 
-stn_lon, stn_lat = -63.5, 44.2
-profile = sample_profile(ds_cube, ["temperature"]; lon = stn_lon, lat = stn_lat)
+profile = sample_profile(ds_cube, ["temperature"]; lon = -63.5, lat = 44.2)
 
-plot(
-    profile["temperature"], profile[:depth],
+plot(profile["temperature"], profile[:depth],
     yflip = true,
     title = "Water Column Temperature Profile at (-63.5°E, 44.2°N)",
-    xlabel = "Temperature (°C)",
-    ylabel = "Depth (m)",
-    lw = 2.5,
-    marker = :circle,
-    color = :crimson
-)
+    xlabel = "Temperature (°C)", ylabel = "Depth (m)",
+    lw = 2.5, marker = :circle, color = :crimson)
 ```
 
-### Geodesy and Rotated Oceanographic Velocity Frames
+## Geodesy and rotated velocity frames
 
-Ocean circulation models (e.g., FVCOM, NEMO) align numerical grids along regional bathymetric isobaths. Eastward and northward velocities $(u_{\text{east}}, v_{\text{north}})$ rotate into along-shore and cross-shore grid velocities via:
+Ocean circulation models align numerical grids along regional isobaths. Eastward and northward velocities rotate into along-shore and cross-shore components through the angle $\theta$:
 
-$$\begin{pmatrix} u_{\text{grid}} \\ v_{\text{grid}} \end{pmatrix} = \begin{pmatrix} \cos\theta & -\sin\theta \\ \sin\theta & \cos\theta \end{pmatrix} \begin{pmatrix} u_{\text{east}} \\ v_{\text{north}} \end{pmatrix}$$
+$$
+\begin{pmatrix} u_{\mathrm{grid}} \\ v_{\mathrm{grid}} \end{pmatrix}
+=
+\begin{pmatrix} \cos\theta & -\sin\theta \\ \sin\theta & \cos\theta \end{pmatrix}
+\begin{pmatrix} u_{\mathrm{east}} \\ v_{\mathrm{north}} \end{pmatrix}.
+$$
 
 ```julia
 stn_coords = [(-64.0, 43.5), (-63.0, 44.0), (-62.0, 44.5)]
@@ -856,29 +967,11 @@ v_grid = zeros(Float64, length(stn_coords))
 for i in eachindex(stn_coords)
     u_grid[i], v_grid[i] = rotate_vector(u_east[i], v_north[i], theta_shelf_deg)
 end
-
-p_geo = quiver(
-    [c[1] for c in stn_coords], [c[2] for c in stn_coords],
-    quiver = (u_east .* 1.5, v_north .* 1.5),
-    title = "Geographic Frame (East / North)",
-    xlabel = "Longitude (°E)", ylabel = "Latitude (°N)",
-    color = :blue, lw = 2.0
-)
-p_rot = quiver(
-    [c[1] for c in stn_coords], [c[2] for c in stn_coords],
-    quiver = (u_grid .* 1.5, v_grid .* 1.5),
-    title = "Rotated Frame (Along / Cross Shelf)",
-    xlabel = "Longitude (°E)", ylabel = "Latitude (°N)",
-    color = :darkgreen, lw = 2.0
-)
-plot(p_geo, p_rot, layout = (1, 2), size = (850, 360))
 ```
 
-### Coastal Boundaries, Marine Masking, and Wave Speeds
+## Coastal masking and wave speeds
 
-`Tethys` bundles validated coastal contours (`SCOTIAN_SHELF_COASTLINE`) and provides polygon containment checks (`is_marine_water`). Restricting maximum water depth $H_{\max}$ constrains the barotropic gravity wave speed:
-
-$$c_{\text{grav}} = \sqrt{g H_{\max}} \le 121.3\,\text{m/s}$$
+`SCOTIAN_SHELF_COASTLINE` supplies validated coastal rings for offline runs, and `is_marine_water` classifies points against them.
 
 ```julia
 rng_mask = MersenneTwister(101)
@@ -889,61 +982,39 @@ marine_status = [
     is_marine_water(pts_lon[i], pts_lat[i]; coastline = SCOTIAN_SHELF_COASTLINE)
     for i in 1:150
 ]
-
-p_coast = plot(
-    title = "Coastline Delineation & Marine Water Classification",
-    xlabel = "Longitude (°E)",
-    ylabel = "Latitude (°N)"
-)
-
-for ring in SCOTIAN_SHELF_COASTLINE
-    plot!(p_coast, ring.lons, ring.lats, color = :gray30, lw = 1.2, fill = (0, 0.25, :gray70))
-end
-
-scatter!(p_coast, pts_lon[marine_status], pts_lat[marine_status], color = :dodgerblue, ms = 4, label = "Marine Water")
-scatter!(p_coast, pts_lon[.!marine_status], pts_lat[.!marine_status], color = :darkorange, ms = 5, marker = :square, label = "Terrestrial Land")
-p_coast
 ```
 
-### Spatial Discretization and Tessellation Algorithms
+Restricting maximum water depth $H_{\max}$ constrains the barotropic gravity wave speed, $c_{\mathrm{grav}} = \sqrt{g H_{\max}} \le 121.3$ m/s for $H_{\max} = 1500$ m.
 
-Comparing three tessellation strategies in `Tethys.Partitioning`:
-
-- **`:hexagonal`**: Honeycomb cells maximizing area-to-perimeter ratios with uniform 6-neighbor topology.
-- **`:cvt`**: Centroidal Voronoi Tessellation via Lloyd's relaxation, minimizing geometric quantization energy.
-- **`:kvt`**: K-Means density-balanced Voronoi, concentrating units in high-density survey areas.
+## Tessellation comparison
 
 ```julia
 rng_tess = MersenneTwister(2024)
-c1_x = randn(rng_tess, 200) .* 0.8 .- 63.5; c1_y = randn(rng_tess, 200) .* 0.6 .+ 44.2
-c2_x = randn(rng_tess, 150) .* 1.2 .- 61.0; c2_y = randn(rng_tess, 150) .* 0.8 .+ 45.0
+c1_x = randn(rng_tess, 200) .* 0.8 .- 63.5
+c1_y = randn(rng_tess, 200) .* 0.6 .+ 44.2
+c2_x = randn(rng_tess, 150) .* 1.2 .- 61.0
+c2_y = randn(rng_tess, 150) .* 0.8 .+ 45.0
 obs_df = DataFrame(lon = vcat(c1_x, c2_x), lat = vcat(c1_y, c2_y))
 
-au_hex = assign_spatial_units(obs_df; x = :lon, y = :lat, area_method = :hexagonal, target_units = 14, exact_units = true)
-au_cvt = assign_spatial_units(obs_df; x = :lon, y = :lat, area_method = :cvt, target_units = 14)
-au_kvt = assign_spatial_units(obs_df; x = :lon, y = :lat, area_method = :kvt, target_units = 14)
-
-p_hex = plot_partition(au_hex; data = obs_df, x = :lon, y = :lat, title = "Hexagonal (:hexagonal)")
-p_cvt = plot_partition(au_cvt; data = obs_df, x = :lon, y = :lat, title = "Centroidal Voronoi (:cvt)")
-p_kvt = plot_partition(au_kvt; data = obs_df, x = :lon, y = :lat, title = "K-Means Density (:kvt)")
-
-plot(p_hex, p_cvt, p_kvt, layout = (1, 3), size = (1000, 340))
+au_hex = assign_spatial_units(obs_df; x = :lon, y = :lat,
+    area_method = :hexagonal, target_units = 14, exact_units = true)
+au_cvt = assign_spatial_units(obs_df; x = :lon, y = :lat,
+    area_method = :cvt, target_units = 14)
+au_kvt = assign_spatial_units(obs_df; x = :lon, y = :lat,
+    area_method = :kvt, target_units = 14)
 ```
 
-### Spatial Graph Topology, Island Bridging, and BYM2 Scaling
+The comparison is plotted in Figure 4. The hexagonal partition has uniform cell area; the CVT equalizes geometric quantization error; the KVT follows observation density.
 
-Intrinsic Autoregressive (ICAR) and Besag-York-Mollié (BYM2) models require a connected spatial graph $\mathcal{G}$ with a single rank deficiency. `scaling_factor_bym2` computes the geometric mean scaling factor:
-
-$$\tau = \exp\left( -\frac{1}{S-1} \sum_{i=1}^{S-1} \ln \lambda_i \right)$$
+## Graph topology and BYM2 scaling
 
 ```julia
 centroids = au_hex.centroids
 W_sparse = spatial_weights_matrix(centroids; method = :knn, k = 4)
 tau_scale = scaling_factor_bym2(W_sparse)
 
-spatial_graph_plot(
-    au_hex.polygons, W_sparse;
-    centroids = centroids,
+spatial_graph_plot(au_hex.centroids, W_sparse;
+    polygons = au_hex.polygons,
     title = "Spatial Adjacency Network (τ = $(round(tau_scale, digits=4)))",
     edge_color = :steelblue,
     edge_lw = 1.3,
@@ -951,24 +1022,16 @@ spatial_graph_plot(
 )
 ```
 
-### Spatiotemporal Synchronization
-
-`assign_spatiotemporal_units` maps multi-year observational data into discrete space-time cells using:
-
-$$st = (t - 1) \cdot S + s$$
+## Spatiotemporal synchronization
 
 ```julia
 obs_df.year = rand(MersenneTwister(999), 2020:2024, nrow(obs_df))
 
 st_results = assign_spatiotemporal_units(
     obs_df;
-    space_x = :lon,
-    space_y = :lat,
-    time_var = :year,
-    area_method = :hexagonal,
-    target_units = 12,
-    exact_units = true,
-    time_method = "unique"
+    space_x = :lon, space_y = :lat, time_var = :year,
+    area_method = :hexagonal, target_units = 12,
+    exact_units = true, time_method = "unique"
 )
 
 S_count = length(st_results.au_spatial.centroids)
@@ -978,32 +1041,11 @@ st_matrix = zeros(Int, S_count, T_count)
 for i in 1:nrow(obs_df)
     st_matrix[st_results.s_idx[i], st_results.t_idx[i]] += 1
 end
-
-p_st_heat = heatmap(
-    2020:2024, 1:S_count, st_matrix,
-    title = "Observation Counts by Space-Time Unit",
-    xlabel = "Year (t)",
-    ylabel = "Spatial Unit Index (s)",
-    colorbar = true
-)
-
-spatial_totals = vec(sum(st_matrix, dims = 2))
-p_st_choro = choropleth(
-    st_results.au_spatial.polygons, spatial_totals;
-    title = "Marginal Spatial Intensity (Total Obs)",
-    cmap = :plasma,
-    colorbar_label = "Observations",
-    show_colorbar = true
-)
-
-plot(p_st_heat, p_st_choro, layout = (1, 2), size = (900, 380))
 ```
 
-### Cross-Mesh Topological Transfer Operators (Resharding)
+The joint index satisfies $st = (t-1)S + s$, so the matrix `st_matrix[s, t]` is a direct reshape of the joint index.
 
-`compute_network_transfer_matrix` constructs a linear transfer operator $P \in \mathbb{R}^{N_{\text{dest}} \times N_{\text{src}}}$ via geometric area-weighted intersection:
-
-$$P_{j, i} = \frac{\text{Area}(B_j \cap A_i)}{\text{Area}(B_j)}, \quad \sum_{i=1}^{N_{\text{src}}} P_{j, i} = 1$$
+## Cross-mesh resharding
 
 ```julia
 au_coarse = assign_spatial_units(obs_df.lon, obs_df.lat; area_method = :cvt, target_units = 10)
@@ -1012,31 +1054,23 @@ au_fine = assign_spatial_units(obs_df.lon, obs_df.lat; area_method = :hexagonal,
 P_transfer = compute_network_transfer_matrix(au_coarse, au_fine; method = :area_weighted)
 u_coarse = [Float64(sin(c[1] * 0.5) + cos(c[2] * 0.5)) for c in au_coarse.centroids]
 u_fine = P_transfer * u_coarse
-
-p_c = choropleth(au_coarse.polygons, u_coarse; title = "Coarse Mesh (10 units)", cmap = :viridis, show_colorbar = false)
-p_f = choropleth(au_fine.polygons, u_fine; title = "Resharded Fine Mesh (30 units)", cmap = :viridis, show_colorbar = true, colorbar_label = "Field Value")
-plot(p_c, p_f, layout = (1, 2), size = (850, 380))
 ```
 
-### Hierarchical Lakehouse Persistence & Open Nested Formats
-
-`TethysStorage` manages multi-group Zarr/NCZarr, NetCDF-4, Arrow, and Parquet archives, while `write_data` / `read_data` persist `TethysDataset` and arbitrary nested `Dict`, `NamedTuple`, `DataFrame`, $N$-D array, and ragged `Vector{Vector{T}}` structures to open, cross-language formats (Hierarchical Zarr and Apache Arrow IPC) instead of `.jld2` or `.rds`/`.rdata`.
+## Hierarchical persistence
 
 ```julia
 mktempdir() do tmp_dir
-    # 1. TethysStorage multi-group archive
     store_file = joinpath(tmp_dir, "lakehouse_demo.zarr")
     gs = open_tethys_storage(store_file; backend = :zarr, create = true)
     create_storage_group(gs, "simulation_2024")
-    test_payload = [Float32(i * 1.5 + j) for i in 1:20, j in 1:15]
-    write_storage_variable!(gs, "simulation_2024", "hydrography_temp", test_payload)
+    payload = [Float32(i * 1.5 + j) for i in 1:20, j in 1:15]
+    write_storage_variable!(gs, "simulation_2024", "hydrography_temp", payload)
     read_back = read_storage_variable(gs, "simulation_2024", "hydrography_temp")
     close_tethys_storage(gs)
 
-    # 2. Complex nested lists via Hierarchical Zarr and Arrow IPC
     nested_payload = Dict(
         "metadata" => (region = "Scotian Shelf", date = Date(2025, 6, 15)),
-        "grid" => test_payload,
+        "grid" => payload,
         "ragged_neighbors" => [[2, 3], [1, 3], [1, 2]],
         "summary" => obs_df[1:5, :]
     )
@@ -1045,11 +1079,14 @@ mktempdir() do tmp_dir
 
     from_zarr = read_data(joinpath(tmp_dir, "archive.zarr"))
     from_arrow = read_data(joinpath(tmp_dir, "archive.arrow"))
-    (zarr_ok = from_zarr["grid"] == test_payload, arrow_ok = from_arrow["ragged_neighbors"] == [[2, 3], [1, 3], [1, 2]])
+    (zarr_ok = from_zarr["grid"] == payload,
+     arrow_ok = from_arrow["ragged_neighbors"] == [[2, 3], [1, 3], [1, 2]])
 end
 ```
 
-### Interactive GIS Mapping with Leaflet.js
+## Interactive GIS mapping
+
+The same partition can be exported as a standalone Leaflet document through the visualization layer:
 
 ```julia
 m_leaf = leaflet_choropleth(
@@ -1060,25 +1097,16 @@ m_leaf = leaflet_choropleth(
     line_weight = 1.0,
     fill_opacity = 0.65
 )
+save_html(m_leaf, "shelf_interactive.html")
 ```
 
-### Hydrodynamic Velocity Fields and Oceanographic Sections
+## Hydrodynamic sections
 
 ```julia
-cents = au_hex.centroids
-vx = [0.15 * cos(c[2] * 2π / 5.0) for c in cents]
-vy = [0.10 * sin(c[1] * 2π / 5.0) for c in cents]
-p_arrows = plot_advection_arrows(
-    au_hex.polygons, vx, vy;
-    centroids = cents,
-    title = "Surface Advection Velocity Field",
-    arrow_color = :navy,
-    scale = 0.8
-)
-
 stn_lons = collect(range(-65.0, -61.0, length = 5))
 depth_layers = collect(range(0.0, 300.0, length = 10))
-temp_sec = [Float64(15.0 * exp(-z / 80.0) + 2.0 * sin(x)) for x in stn_lons, z in depth_layers]
+temp_sec = [Float64(15.0 * exp(-z / 80.0) + 2.0 * sin(x))
+            for x in stn_lons, z in depth_layers]
 bathy = [120.0, 180.0, 250.0, 220.0, 150.0]
 hydro_obj = (temperature = temp_sec, seafloor = bathy)
 au_stns = (centroids = [[x, 44.0] for x in stn_lons],)
@@ -1091,44 +1119,38 @@ p_sec = plot_hydrodynamic_section(
     cmap = :thermal,
     title = "Hydrodynamic Temperature Section across Scotian Shelf"
 )
-
-plot(p_arrows, p_sec, layout = (1, 2), size = (1000, 420))
 ```
 
----
+# Configuration and command line
 
-## Configuration, CLI, and Walkthrough Notes
+`Tethys.Config` provides strict TOML parsing and validation shared across downstream packages: `parse_file`, `require_section`, `require_key`, and typed extractors `load_float`, `load_int`, `load_bool`, `load_reals`, and `load_ints`, with domain validators such as `positive`, `non_negative`, and `unit_range_ok`. `load_config`, `save_config`, `get_config_value`, `resolve_config_path`, and `validate_config` form the public configuration API.
 
-### Strict Typed Configuration (`Tethys.Config`)
-`Tethys.Config` provides strict TOML parsing and validation helpers shared across downstream packages:
-- `parse_file(path)`: Parses a TOML configuration file.
-- `require_section(cfg, key)` / `require_key(section, key)`: Enforce required configuration sections and keys with explicit errors.
-- `load_float`, `load_int`, `load_bool`, `load_reals`, `load_ints`: Typed extraction helpers with domain validators (`positive`, `non_negative`, `unit_range_ok`).
+`Tethys.CLI` parses `--key=value`, `--flag`, and positional actions into a normalized dictionary through `parse_cli_args(args; allowed_flags = nothing)`, rejecting unknown flags when an allow-list is supplied. `print_cli_help` renders usage summaries.
 
-### Command-Line Parsing (`Tethys.CLI`)
-- `parse_cli_args(args; allowed_flags = nothing)`: Parses `--key=value`, `--flag`, and positional actions into a normalized dictionary while rejecting unknown flags when `allowed_flags` is provided.
-- `print_cli_help(...)`: Renders standardized CLI usage summaries.
+Call-time biodata directory accessors (`raw_data_dir`, `ingested_data_dir`, `discretized_data_dir`) resolve lakehouse paths dynamically rather than caching module-load-time constants, so a process can switch project roots without restarting.
 
-### Call-Time Biodata Directory Accessors
-- `raw_data_dir()`, `ingested_data_dir()`, and `discretized_data_dir()` resolve biodata lakehouse paths dynamically at call time rather than caching module-load-time constants.
+# Reproducibility
 
-### User Walkthrough
-- The preceding "Guided Walkthrough of Core Workflows" section provides an interactive-style Markdown walkthrough of core `Tethys` workflows, spatial partitioning, and nested container persistence.
+The manuscript and figures are generated from source by a Makefile in the project directory:
 
----
+- `make figures` runs `julia --project=../TethysPlots media/generate_figures.jl` and rewrites every demonstration figure;
+- `make pdf` runs pandoc on `Tethys.md` with `--citeproc` and `--bibliography=references.bib`, using `pdflatex` as the PDF engine;
+- `make html`, `make docx`, and `make epub` produce alternative formats through pandoc;
+- `make clean` removes LaTeX intermediates;
+- `make view` opens the generated PDF.
 
-## Methodological References
+The figure target runs in the TethysPlots project environment because plotting is provided by that package, which in turn declares Tethys as a development dependency. This keeps the visualization code in the ecosystem's designated layer rather than duplicating it in Tethys. The PDF target requires pandoc and a LaTeX installation; the figure target requires only Julia and the two project environments.
 
-- **Besag, J. (1974)**. Spatial interaction and the statistical analysis of lattice systems. *Journal of the Royal Statistical Society: Series B (Methodological)*, 36(2), 192–225.
-- **Besag, J., York, J., & Mollié, A. (1991)**. Bayesian image restoration, with two applications in spatial statistics. *Annals of the Institute of Statistical Mathematics*, 43(1), 1–20.
-- **Du, Q., Faber, V., & Gunzburger, M. (1999)**. Centroidal Voronoi tessellations: applications and algorithms. *SIAM Review*, 41(4), 637–676.
-- **Fotheringham, A. S., & Wong, D. W. (1991)**. The modifiable areal unit problem in multivariate statistical analysis. *Environment and Planning A*, 23(7), 1025–1044.
-- **Jenks, G. F. (1967)**. The data model concept in statistical mapping. *International Yearbook of Cartography*, 7, 186–190.
-- **Knorr-Held, L. (2000)**. Bayesian modelling of inseparable space-time variation in disease rates. *Statistics in Medicine*, 19(17-18), 2555–2567.
-- **Large, W. G., & Pond, S. (1981)**. Open ocean momentum flux measurements in moderate to strong winds. *Journal of Physical Oceanography*, 11(3), 324–336.
-- **Lloyd, S. (1982)**. Least squares quantization in PCM. *IEEE Transactions on Information Theory*, 28(2), 129–137.
-- **Okabe, A., Boots, B., Sugihara, K., & Chiu, S. N. (2000)**. *Spatial Tessellations: Concepts and Applications of Voronoi Diagrams* (2nd ed.). John Wiley & Sons.
-- **Openshaw, S. (1984)**. *The Modifiable Areal Unit Problem*. Geo Books, Norwich.
-- **Riebler, A., Sørbye, S. H., Simpson, D., & Rue, H. (2016)**. An intuitive Bayesian spatial model for disease mapping that accounts for scaling. *Statistical Methods in Medical Research*, 25(4), 1145–1165.
-- **Roberts, D. R., et al. (2017)**. Cross-validation strategies for data with temporal, spatial, hierarchical or phylogenetic structure. *Ecography*, 40(8), 913–929.
-- **Snyder, J. P. (1987)**. *Map projections—A working manual* (U.S. Geological Survey Professional Paper 1395). Washington, DC: U.S. Government Printing Office.
+Reproducibility here means that the numerical content of every figure is determined by a short script in the repository and that the manuscript consumes the outputs by relative path. It does not imply bitwise determinism across Julia versions, since the plotting backend and font stack can alter raster output even when the underlying data are identical.
+
+# Discussion
+
+Tethys is deliberately broad, and the breadth is the point: it occupies the layer between raw environmental data and the statistical models that consume it. The package does not attempt to be a general-purpose GIS. It provides the operations that the Tethys ecosystem repeatedly needs, with strict metadata handling at the boundaries. Three consequences follow.
+
+First, the storage layer is format-first rather than language-first. Every persisted object is readable by an external Zarr, NetCDF, Parquet, or Arrow implementation. This makes the lakehouse auditable outside Julia and avoids the long-term dependency risk of a language-specific serializer.
+
+Second, the partitioning subsystem treats discretization as a modelling decision rather than a preprocessing detail. The choice of `area_method`, `target_units`, and graph construction changes the effective sample size, the interpretability of the BYM2 mixing parameter, and the spatial cross-validation folds. Exposing the algorithms and their diagnostics in one API makes those choices explicit and comparable.
+
+Third, coordinate and geometry handling is explicit about failure. A CRS must be declared, a depth index must exist, and a polygon count must match a value count. The cost is additional argument passing; the benefit is that a silent misprojection or a recycled vector does not propagate into a model fit.
+
+Several limitations are worth stating. Tessellation in geographic degrees is subject to distortion unless the caller projects first; the package documents the requirement but does not enforce it. The BYM2 scaling factor is computed from a dense symmetric eigendecomposition, which is appropriate for hundreds to a few thousand units but not for very large graphs. The medallion hierarchy is a convention, not a transactional catalog. The acquisition drivers depend on external services and are subject to their availability and licensing. Each of these is a boundary of the current scope rather than a hidden assumption.
