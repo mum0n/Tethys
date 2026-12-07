@@ -2,10 +2,7 @@
 
 Foundational geospatial data model, coordinate reference systems, hierarchical analytical lakehouse storage, automated spatial and spatiotemporal partitioning, and environmental data ingestion engine for the Tethys ecosystem.
 
-For the complete API specification, mathematical foundations, architectural review, and reproducible examples, see:
-
-- [**Tethys API & User's Manual**](Tethys.md)
-- [**Tethys Walkthrough Notes**](TethysNotes.md)
+For the complete API specification, mathematical foundations, architectural review, guided walkthrough of core workflows, and reproducible examples, see [Tethys API & User's Manual](Tethys.md).
 
 ---
 
