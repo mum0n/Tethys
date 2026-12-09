@@ -183,7 +183,7 @@ Construct a regular hexagonal tessellation in planar km coordinates from
 observation lon/lat points, then back-project polygon vertices and centroids
 to geographic coordinates for reporting and visualisation.
 
-# Hex geometry (flat-top orientation)
+# Hex geometry (pointy-top orientation)
 For circumradius r (km = side length for a regular hexagon):
 - Column spacing: dx = √3 r
 - Row spacing:    dy = 1.5 r
@@ -276,7 +276,7 @@ function build_hex_mesh(
     polygons_lonlat  = Vector{Vector{Tuple{Float64, Float64}}}(undef, S)
     centroids_lonlat = Vector{Tuple{Float64, Float64}}(undef, S)
 
-    # Flat-top hexagon: vertices at 30°, 90°, 150°, 210°, 270°, 330°
+    # Pointy-top hexagon: vertices at 30°, 90°, 150°, 210°, 270°, 330°
     hex_angles = (30.0 .+ 60.0 .* (0:5)) .* (π / 180.0)
 
     for (i, (cx, cy)) in enumerate(centroids_km)

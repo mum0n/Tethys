@@ -136,7 +136,8 @@ function _init_zarr_storage(path::String, read_only::Bool, create::Bool)
     if isdir(path) && isfile(joinpath(path, ".zgroup"))
         return Zarr.zopen(path, "w")
     else
-        create && mkpath(path)
+        create || error("Zarr store '$(path)' does not exist and create=false.")
+        mkpath(path)
         return Zarr.zgroup(path)
     end
 end

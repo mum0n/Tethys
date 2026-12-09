@@ -175,9 +175,10 @@ function _read_coord(v, vname::AbstractString)
 end
 
 """
-    _read_data(v) -> Array{Float64}
+    _read_data(v) -> Array
 
-Read a data variable into its declared shape, mapping missing values to `NaN`.
+Read a data variable into its declared shape, mapping missing floating-point values to `NaN`
+while preserving integer, boolean, and string element types when present.
 
 NCDatasets' `v[:]` returns a flat vector even for N-dimensional variables, so the result
 is reshaped to `size(v)`; keeping the shape is what makes the dimension records line up
@@ -185,19 +186,18 @@ with the data.
 """
 function _read_data(v)
     raw = collect(v[:])
-    # Decided by the element type, not by `NCDatasets.ismissing`. `ismissing` asks whether
-    # the variable declares `missing_value`, and WOA23's `t_an` declares `fillvalue` with an
-    # empty `missing_values` attribute: NCDatasets still types the array
-    # `Union{Missing, Float32}` and fills those cells with `missing`, `ismissing` says no, and
-    # the conversion below then fails on the first filled cell. The element type cannot lie.
-    if Missing <: eltype(raw) || eltype(raw) <: Missing
-        values = map(raw) do x
-            ismissing(x) ? NaN : Float64(x)
+    T = eltype(raw)
+    if T <: AbstractFloat
+        values = Float64.(raw)
+    elseif Missing <: T || T <: Missing
+        nonmiss = Base.nonmissingtype(T)
+        if nonmiss <: AbstractFloat
+            values = map(x -> ismissing(x) ? NaN : Float64(x), raw)
+        else
+            values = raw
         end
     else
-        values = map(raw) do x
-            Float64(x)
-        end
+        values = raw
     end
     return reshape(values, size(v))
 end

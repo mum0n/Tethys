@@ -345,7 +345,13 @@ function _write_zarr_node!(
             _write_zarr_node!(grp, ck, cv; compressor = compressor)
         end
     elseif val isa NamedTuple
-        attrs, children = _prepare_zarr_attrs(pairs(val), Dict{String, Any}("_tethys_kind" => "namedtuple"))
+        attrs, children = _prepare_zarr_attrs(
+            pairs(val),
+            Dict{String, Any}(
+                "_tethys_kind" => "namedtuple",
+                "_field_order" => String.(collect(keys(val))),
+            )
+        )
         grp = Zarr.zgroup(parent, key; attrs = attrs)
         for (ck, cv) in children
             _write_zarr_node!(grp, ck, cv; compressor = compressor)
@@ -488,7 +494,13 @@ function _save_nested_zarr(
     if data isa AbstractDict
         attrs, children = _prepare_zarr_attrs(pairs(data), Dict{String, Any}("_tethys_kind" => "dict"))
     elseif data isa NamedTuple
-        attrs, children = _prepare_zarr_attrs(pairs(data), Dict{String, Any}("_tethys_kind" => "namedtuple"))
+        attrs, children = _prepare_zarr_attrs(
+            pairs(data),
+            Dict{String, Any}(
+                "_tethys_kind" => "namedtuple",
+                "_field_order" => String.(collect(keys(data))),
+            )
+        )
     elseif data isa DataFrame
         cols = String.(names(data))
         attrs, children = _prepare_zarr_attrs(
@@ -586,7 +598,11 @@ function _read_zarr_group(grp::Zarr.ZGroup)
         end
         return df
     elseif kind == "namedtuple"
-        ks = Tuple(Symbol.(sort!(collect(keys(result)))))
+        ks = if haskey(grp.attrs, "_field_order")
+            Tuple(Symbol.(String.(grp.attrs["_field_order"])))
+        else
+            Tuple(Symbol.(sort!(collect(keys(result)))))
+        end
         vs = Tuple(result[string(k)] for k in ks)
         return NamedTuple{ks}(vs)
     end

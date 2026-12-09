@@ -42,18 +42,19 @@ function regrid_dataset_regular(ds::TethysDataset; lon::AbstractVector, lat::Abs
     
     lon_dim = Dimension(name=:lon, size=length(lon), coords=lon, units="degrees_east")
     lat_dim = Dimension(name=:lat, size=length(lat), coords=lat, units="degrees_north")
-    coords[:lon] = TethysArray(lon, (lon_dim,), CoordinateSystem(), Dict{String, Any}())
-    coords[:lat] = TethysArray(lat, (lat_dim,), CoordinateSystem(), Dict{String, Any}())
+    target_crs = CoordinateSystem(crs = "EPSG:4326")
+    coords[:lon] = TethysArray(lon, (lon_dim,), target_crs, Dict{String, Any}())
+    coords[:lat] = TethysArray(lat, (lat_dim,), target_crs, Dict{String, Any}())
     dims[:lon] = lon_dim
     dims[:lat] = lat_dim
     
     if !isempty(depth)
         dep_dim = Dimension(name=:depth, size=length(depth), coords=depth, units="meters", standard_name="depth")
-        coords[:depth] = TethysArray(depth, (dep_dim,), CoordinateSystem(), Dict{String, Any}())
+        coords[:depth] = TethysArray(depth, (dep_dim,), target_crs, Dict{String, Any}())
         dims[:depth] = dep_dim
     end
     
-    target = TethysDataset(Dict{String, TethysArray}(), coords, dims, ds.crs, Dict{String, Any}(), ds.backend, "regular_grid")
+    target = TethysDataset(Dict{String, TethysArray}(), coords, dims, target_crs, Dict{String, Any}(), ds.backend, "regular_grid")
     
     return regrid_dataset(ds, target; method=method)
 end

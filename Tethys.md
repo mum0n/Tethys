@@ -515,7 +515,7 @@ Hexagonal tessellations partition the plane into regular honeycombs [@Sahr2003].
 - odd rows offset by $\frac{\sqrt{3}}{2} R$;
 - vertices $v_k = \left(x_c + R\cos\left(\frac{\pi}{6} + \frac{k\pi}{3}\right), \; y_c + R\sin\left(\frac{\pi}{6} + \frac{k\pi}{3}\right)\right)$, $k = 0, \dots, 5$.
 
-`build_hex_mesh` extends the construction to geographic coordinates: it projects observations to a local tangent plane in kilometres, lays out a flat-topped hex grid with adjacency threshold $\sqrt{3} r \times 1.05$, symmetrizes $W$, and back-projects vertices and centroids to longitude/latitude. The returned named tuple contains `centroids_km`, `centroids_lonlat`, `polygons_km`, `polygons_lonlat`, `n_units`, `W`, `radius_km`, `areas_km2`, and the projection origin.
+`build_hex_mesh` extends the construction to geographic coordinates: it projects observations to a local tangent plane in kilometres, lays out a pointy-topped hex grid with adjacency threshold $\sqrt{3} r \times 1.05$, symmetrizes $W$, and back-projects vertices and centroids to longitude/latitude. The returned named tuple contains `centroids_km`, `centroids_lonlat`, `polygons_km`, `polygons_lonlat`, `n_units`, `W`, `radius_km`, `areas_km2`, and the projection origin.
 
 ![A regular hexagonal mesh constructed over a $1^\circ \times 1.5^\circ$ window with a 22 km cell size, showing the areal units and the six-neighbour adjacency graph.](media/fig_hex_mesh.png){#fig_hexmesh width=75%}
 

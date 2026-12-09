@@ -34,7 +34,13 @@ function discretize_data(
         brks = minv:dx:maxv
     elseif method == "quantile_regular"
         q = quantile(X, quantile_bounds)
-        brks = range(q[1], q[2], length=N_cat + 1)
+        lo_x, hi_x = minimum(X), maximum(X)
+        if N_cat >= 3 && q[1] < q[2] && lo_x < q[1] && hi_x > q[2]
+            inner = collect(range(q[1], q[2], length = N_cat - 1))
+            brks = vcat(lo_x, inner, hi_x)
+        else
+            brks = range(min(lo_x, q[1]), max(hi_x, q[2]), length = N_cat + 1)
+        end
     elseif method == "kmeans"
         X_mat = reshape(X, 1, :)
         R = kmeans(X_mat, N_cat)
@@ -188,11 +194,15 @@ function assign_spatiotemporal_units(
     col_x, col_y = _detect_xy_columns(df; x=space_x, y=space_y)
     col_t = _detect_time_column(df; time_var=time_var)
 
+    time_kw_names = (:brks, :probs, :dx, :minv, :maxv, :quantile_bounds)
+    space_kw = (; (k => v for (k, v) in kwargs if !(k in time_kw_names))...)
+    time_kw = (; (k => v for (k, v) in kwargs if k in time_kw_names)...)
+
     au_space = assign_spatial_units(
         df; x=col_x, y=col_y, area_method=area_method,
-        target_units=target_units, kwargs...
+        target_units=target_units, space_kw...
     )
-    au_time = assign_time_units(df[!, col_t]; time_method=time_method, t_N=t_N, kwargs...)
+    au_time = assign_time_units(df[!, col_t]; time_method=time_method, t_N=t_N, time_kw...)
 
     S = length(au_space.centroids)
     T = au_time.N_cat

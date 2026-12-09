@@ -195,16 +195,23 @@ template-created store the same way it reads a saved one:
   * each variable has an array of the declared shape, chunked, with
     `_ARRAY_DIMENSIONS` naming its axes.
 
-`variables` is a vector of `(name, shape, dim_names, chunks)` tuples. `chunks` may be
-`nothing` for the default.
+`variables` is a vector of `(name, shape, dim_names, chunks)` or
+`(name, shape, dim_names, chunks, eltype)` tuples. `chunks` may be `nothing` for the
+default, and `eltype` defaults to `Float32`.
 """
 function create_zarr_template(uri::AbstractString;
                               dims::Dict{Symbol, Dimension},
                               attrs::Dict{String, Any} = Dict{String, Any}(),
-                              variables::Vector{<:Tuple{String, Tuple, Vector{String}, Any}},
-                              compressor = Zarr.BloscCompressor(; cname = "zstd", clevel = 7, shuffle = 1))
+                              variables::Vector{<:Tuple},
+                              compressor = Zarr.BloscCompressor(; cname = "zstd", clevel = 7, shuffle = 1),
+                              overwrite::Bool = false)
     path = strip_scheme(uri)
-    isdir(path) && rm(path; recursive = true)
+    if isdir(path)
+        overwrite || error(
+            "Cannot create Zarr template '$(uri)': it already exists. Pass overwrite=true to replace it."
+        )
+        rm(path; recursive = true)
+    end
     g = zgroup(path; attrs = merge(_dimension_record(dims), attrs))
 
     # Dimensions first: a coordinate array defines the axis its variables are chunked on.
@@ -216,10 +223,12 @@ function create_zarr_template(uri::AbstractString;
         g.arrays[string(dim)][:] = collect(Float64, d.coords)
     end
 
-    for (name, shape, dim_names, chunks) in variables
+    for var_spec in variables
+        name, shape, dim_names, chunks = var_spec[1], var_spec[2], var_spec[3], var_spec[4]
+        el_T = length(var_spec) >= 5 ? var_spec[5] : Float32
         chosen = isnothing(chunks) ? default_chunks(shape) : Tuple(chunks)
         kw = isnothing(compressor) ? (;) : (; compressor = compressor)
-        zcreate(Float32, g, name, shape...;
+        zcreate(el_T, g, name, shape...;
                 chunks = chosen,
                 attrs = Dict{String, Any}("_ARRAY_DIMENSIONS" => [String(n) for n in dim_names]),
                 kw...)

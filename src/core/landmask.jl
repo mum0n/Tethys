@@ -96,7 +96,13 @@ function point_in_polygon(x::Real, y::Real, poly::AbstractVector)::Bool
     isempty(poly) && return false
     if first(poly) isa AbstractVector && !isempty(first(poly)) &&
        (first(first(poly)) isa Tuple || first(first(poly)) isa AbstractVector)
-        return any(sub -> point_in_polygon(x, y, sub), poly)
+        # Even-odd parity across rings treats interior hole rings as exterior
+        # while still returning true for disjoint island rings.
+        inside = false
+        for sub in poly
+            point_in_polygon(x, y, sub) && (inside = !inside)
+        end
+        return inside
     end
     n = length(poly)
     n < 3 && return false
@@ -234,7 +240,15 @@ function is_point_on_land(
         (poly.lons[begin] == poly.lons[end] && poly.lats[begin] == poly.lats[end]) || continue
         min_x, max_x = extrema(poly.lons)
         min_y, max_y = extrema(poly.lats)
-        if x >= min_x && x <= max_x && y >= min_y && y <= max_y
+        (y >= min_y && y <= max_y) || continue
+        if max_x - min_x > 180.0
+            lons_360 = [mod(lon_v, 360.0) for lon_v in poly.lons]
+            x_360 = mod(x, 360.0)
+            min360, max360 = extrema(lons_360)
+            if x_360 >= min360 && x_360 <= max360 && point_in_polygon(x_360, y, lons_360, poly.lats)
+                return true
+            end
+        elseif x >= min_x && x <= max_x
             if point_in_polygon(x, y, poly.lons, poly.lats)
                 return true
             end

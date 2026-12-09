@@ -36,7 +36,6 @@ export
     rotate_vector_to_grid,
     rotate_vector_to_geo,
     reproject_to_geographic,
-    optimal_shelf_rotation_angle,
     utm_to_lonlat,
     lonlat_to_utm,
     extract_wkt,

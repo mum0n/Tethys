@@ -256,7 +256,7 @@ export
     is_planar, resolve_crs, build_projection, project_forward, project_inverse,
     grid_convergence_angle, geographic_to_rotated,
     rotated_to_geographic, rotate_vector, unrotate_vector, rotate_vector_to_grid, rotate_vector_to_geo,
-    reproject_to_geographic, optimal_shelf_rotation_angle,
+    reproject_to_geographic,
     utm_to_lonlat, lonlat_to_utm, extract_wkt, is_wgs84_wkt,
     CoordinateTransformer, build_coordinate_transformer, transform_point, transform_polygon,
     projection_from_crs, transform_coordinates, transform_vector_dataset, projection_signature,

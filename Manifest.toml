@@ -357,10 +357,10 @@ version = "1.6.1"
 
 [[deps.CoordRefSystems]]
 deps = ["ForwardDiff", "Random", "Rotations", "StaticArrays", "Unitful"]
-git-tree-sha1 = "9aedf8645b0cea406f856f195c3322a6d8b045b4"
+git-tree-sha1 = "5582065c23d7b9d8589980c3dee58bbddea0f867"
 registries = "General"
 uuid = "b46f11dc-f210-4604-bfba-323c1ec968cb"
-version = "0.21.4"
+version = "0.21.5"
 
 [[deps.CoreMath]]
 deps = ["CoreMath_jll"]
@@ -800,10 +800,10 @@ version = "1.4.1"
 
 [[deps.LazyArrays]]
 deps = ["ArrayLayouts", "FillArrays", "LinearAlgebra", "MacroTools", "SparseArrays"]
-git-tree-sha1 = "2319c8894f7b60bc24071d54f937ecd09ae7a82c"
+git-tree-sha1 = "af8cd1312913146eae4f33a196c732701b952655"
 registries = "General"
 uuid = "5078a376-72f3-5289-bfd5-ec5146d43c02"
-version = "2.14.10"
+version = "2.14.11"
 
     [deps.LazyArrays.extensions]
     LazyArraysBandedMatricesExt = "BandedMatrices"

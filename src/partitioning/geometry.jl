@@ -42,31 +42,38 @@ expand_hull(coords::Vector{<:Tuple{Real, Real}}, buffer_dist::Real) =
 """
     get_polygon_area(poly_coords::AbstractVector)
 
-Calculates the 2D surface area of a polygon using the Shoelace formula.
-Coordinates are expected as a vector of `(x, y)` tuples or vectors.
+Calculates the 2D surface area of a polygon or `(NaN, NaN)`-separated multipolygon
+using the Shoelace formula summed across rings. Rejects `Inf` or half-`NaN` vertices.
 """
 function get_polygon_area(poly_coords::AbstractVector)
-    valid_pts = Tuple{Float64, Float64}[]
+    rings = Vector{Tuple{Float64, Float64}}[]
+    current = Tuple{Float64, Float64}[]
     for p in poly_coords
         x, y = float(p[1]), float(p[2])
-        if !isnan(x) && !isinf(x) && !isnan(y) && !isinf(y)
-            push!(valid_pts, (x, y))
+        if isnan(x) && isnan(y)
+            if !isempty(current)
+                push!(rings, current)
+                current = Tuple{Float64, Float64}[]
+            end
+            continue
+        elseif isnan(x) || isnan(y) || isinf(x) || isinf(y)
+            throw(ArgumentError("Invalid non-finite polygon vertex: ($x, $y)."))
         end
+        push!(current, (x, y))
     end
+    !isempty(current) && push!(rings, current)
 
-    if length(valid_pts) > 1 && valid_pts[1] == valid_pts[end]
-        valid_pts = valid_pts[1:end-1]
+    total_area = 0.0
+    for ring in rings
+        if length(ring) > 1 && ring[1] == ring[end]
+            ring = ring[1:end-1]
+        end
+        length(ring) < 3 && continue
+        x = [p[1] for p in ring]
+        y = [p[2] for p in ring]
+        total_area += 0.5 * abs(dot(x, circshift(y, 1)) - dot(y, circshift(x, 1)))
     end
-
-    if length(valid_pts) < 3
-        return 0.0
-    end
-
-    x = [p[1] for p in valid_pts]
-    y = [p[2] for p in valid_pts]
-
-    # Shoelace formula
-    return 0.5 * abs(dot(x, circshift(y, 1)) - dot(y, circshift(x, 1)))
+    return total_area
 end
 
 get_polygon_area(s_x::AbstractVector, s_y::AbstractVector) = get_polygon_area(tuple.(s_x, s_y))
@@ -113,9 +120,9 @@ function get_coords_from_geom(geom)
                 push!(coords, (LibGEOS.getX(seq, 1), LibGEOS.getY(seq, 1)))
             end
         elseif type_id == LibGEOS.GEOS_MULTIPOLYGON
-            n_geoms = LibGEOS.numGeometries(geom)
-            for i in 1:n_geoms
-                poly = LibGEOS.getGeometryN(geom, i)
+            polys = LibGEOS.getGeometries(geom)
+            n_geoms = length(polys)
+            for (i, poly) in enumerate(polys)
                 ring = LibGEOS.exteriorRing(poly)
                 n = LibGEOS.numPoints(ring)
                 for j in 1:n
@@ -169,6 +176,19 @@ function get_kde_seeds(coords::Vector{<:Tuple{Real, Real}}, target_u::Integer)
     return [(Float64(u_pts[i][1]), Float64(u_pts[i][2])) for i in idx]
 end
 
+
+function _polygons_share_edge(g1, g2; tol::Float64 = 0.0)::Bool
+    inter = LibGEOS.intersection(g1, g2)
+    if !LibGEOS.isEmpty(inter) &&
+       (LibGEOS.geomLength(inter) > 0.0 || LibGEOS.area(inter) > 0.0)
+        return true
+    end
+    if tol > 0.0
+        b_inter = LibGEOS.intersection(LibGEOS.buffer(g1, tol), g2)
+        return LibGEOS.area(b_inter) > 0.0
+    end
+    return false
+end
 
 """
     get_voronoi_polygons_and_edges(centroids, hull_geom, tol=1e-7)
@@ -268,15 +288,9 @@ function get_voronoi_polygons_and_edges(
         for jdx in idx+1:length(active_ids)
             j = active_ids[jdx]
             g2 = valid_geoms[j]
-            if LibGEOS.touches(g1, g2)
+            if _polygons_share_edge(g1, g2; tol = Float64(tol))
                 push!(v_edges, ((Float64(centroids[i][1]), Float64(centroids[i][2])),
                                 (Float64(centroids[j][1]), Float64(centroids[j][2]))))
-            else
-                g1_b = LibGEOS.buffer(g1, Float64(tol))
-                if LibGEOS.intersects(g1_b, g2)
-                    push!(v_edges, ((Float64(centroids[i][1]), Float64(centroids[i][2])),
-                                    (Float64(centroids[j][1]), Float64(centroids[j][2]))))
-                end
             end
         end
     end

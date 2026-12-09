@@ -63,9 +63,6 @@ function _merge_undersized_polygons!(
             try
                 merged_geom = LibGEOS.union(lg_polys[best_neighbor], p_small)
                 if !LibGEOS.isEmpty(merged_geom)
-                    if LibGEOS.geomTypeId(merged_geom) == LibGEOS.GEOS_MULTIPOLYGON
-                        merged_geom = LibGEOS.convexhull(merged_geom)
-                    end
                     lg_polys[best_neighbor] = merged_geom
                     polys_coords[best_neighbor] = get_coords_from_geom(merged_geom)
                     cent_g = LibGEOS.centroid(merged_geom)
@@ -228,6 +225,60 @@ function _adjust_to_exact_units!(
 end
 
 
+function _assign_points_to_polygons(
+    pts_mat::AbstractMatrix{<:Real},
+    lg_polys::Vector,
+    centroids::Vector{Tuple{Float64, Float64}}
+)::Vector{Int}
+    n_pts = size(pts_mat, 2)
+    n_polys = length(lg_polys)
+    assigns = zeros(Int, n_pts)
+    bboxes = Vector{NTuple{4, Float64}}(undef, n_polys)
+    for j in 1:n_polys
+        coords = get_coords_from_geom(lg_polys[j])
+        valid = [c for c in coords if !isnan(c[1]) && !isnan(c[2])]
+        if isempty(valid)
+            bboxes[j] = (Inf, -Inf, Inf, -Inf)
+        else
+            xs = [c[1] for c in valid]
+            ys = [c[2] for c in valid]
+            bboxes[j] = (minimum(xs), maximum(xs), minimum(ys), maximum(ys))
+        end
+    end
+
+    unmatched = Int[]
+    for i in 1:n_pts
+        x = Float64(pts_mat[1, i])
+        y = Float64(pts_mat[2, i])
+        pt = LibGEOS.Point(x, y)
+        hit = 0
+        for j in 1:n_polys
+            xmin, xmax, ymin, ymax = bboxes[j]
+            (xmin <= x <= xmax && ymin <= y <= ymax) || continue
+            if LibGEOS.coveredby(pt, lg_polys[j])
+                hit = j
+                break
+            end
+        end
+        if hit > 0
+            assigns[i] = hit
+        else
+            push!(unmatched, i)
+        end
+    end
+
+    if !isempty(unmatched)
+        c_mat = hcat([[c[1], c[2]] for c in centroids]...)
+        tree = KDTree(c_mat)
+        sub_pts = pts_mat[:, unmatched]
+        assigns_knn, _ = knn(tree, sub_pts, 1)
+        for (k, idx) in enumerate(unmatched)
+            assigns[idx] = assigns_knn[k][1]
+        end
+    end
+    return assigns
+end
+
 """
     assign_spatial_units(s_x, s_y; area_method=:avt, target_units=10, exact_units=false,
                          target_area=nothing, min_area=0.0, max_area=Inf, min_points=1,
@@ -279,6 +330,15 @@ function assign_spatial_units(
     prune_empty::Bool=false, merge_small_polygons::Bool=false,
     input_polygons=nothing, geom_hull=nothing, kwargs...
 )
+    crs_arg = get(kwargs, :crs, get(kwargs, :wkt, nothing))
+    if crs_arg !== nothing
+        crs_str = uppercase(strip(string(crs_arg)))
+        if crs_str in ("EPSG:4326", "CRS84", "OGC:CRS84") || occursin("4326", crs_str)
+            @warn "assign_spatial_units computes planar Euclidean areas and distances; " *
+                  "reproject geographic coordinates to a planar CRS before partitioning."
+        end
+    end
+
     s_coord_tuple_local = tuple.(Float64.(s_x), Float64.(s_y))
     pts_mat = hcat([[p[1], p[2]] for p in s_coord_tuple_local]...)
     n_pts = length(s_x)
@@ -513,34 +573,27 @@ end
         end
     end
 
-    # C. Point Assignments
-    c_mat = hcat([[c[1], c[2]] for c in final_centroids]...)
-    tree = KDTree(c_mat)
-    assigns_knn, _ = knn(tree, pts_mat, 1)
-    new_assigns = [a[1] for a in assigns_knn]
+    # C. Point Assignments (polygon containment with nearest-centroid fallback)
+    new_assigns = _assign_points_to_polygons(pts_mat, lg_polys, final_centroids)
 
     # D. Prune empty units if requested
     if prune_empty && length(final_centroids) > 1
-        active_units = unique(new_assigns)
+        active_units = sort!(unique(new_assigns))
         if length(active_units) < length(final_centroids)
             lg_polys = lg_polys[active_units]
             polys_coords = polys_coords[active_units]
             final_centroids = final_centroids[active_units]
 
             # Reassign points
-            c_mat = hcat([[c[1], c[2]] for c in final_centroids]...)
-            tree = KDTree(c_mat)
-            assigns_knn, _ = knn(tree, pts_mat, 1)
-            new_assigns = [a[1] for a in assigns_knn]
+            new_assigns = _assign_points_to_polygons(pts_mat, lg_polys, final_centroids)
         end
     end
 
-    # E. Construct Final Adjacency Graph W
+    # E. Construct Final Adjacency Graph W (1D shared boundaries only)
     n_units = length(final_centroids)
     g = SimpleGraph(n_units)
     for i in 1:n_units, j in (i+1):n_units
-        if LibGEOS.touches(lg_polys[i], lg_polys[j]) ||
-   LibGEOS.intersects(LibGEOS.buffer(lg_polys[i], 1e-7), lg_polys[j])
+        if _polygons_share_edge(lg_polys[i], lg_polys[j]; tol = 1e-7)
             add_edge!(g, i, j)
         end
     end

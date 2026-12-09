@@ -50,6 +50,7 @@ function get_cvt_centroids(
         end
 
         if isempty(shifts) || mean(shifts) < cfg.tolerance
+            curr_centroids = new_centroids
             termination_reason = "convergence"
             break
         end
@@ -68,6 +69,7 @@ function get_cvt_centroids(
 
         curr_mean_density = mean(counts)
         if abs(curr_mean_density - last_mean_density) < cfg.tolerance && iter > 1
+            curr_centroids = new_centroids
             termination_reason = "density_convergence"
             break
         end
@@ -75,6 +77,7 @@ function get_cvt_centroids(
 
         cv_val = std(counts) / (mean(counts) + 1e-9)
         if abs(cv_val - last_cv) < cfg.tolerance && iter > 1
+            curr_centroids = new_centroids
             termination_reason = "cv_convergence"
             break
         end
@@ -470,12 +473,12 @@ function get_hvt_centroids(
                  idx_to_split = argmax(counts)
                  group_pts = coords[s_idx .== idx_to_split]
                  if length(group_pts) >= 2 * cfg.min_points
-                    new_seeds = [
-                        (mean(p[1] for p in group_pts) * 0.99,
-                         mean(p[2] for p in group_pts) * 0.99),
-                        (mean(p[1] for p in group_pts) * 1.01,
-                         mean(p[2] for p in group_pts) * 1.01)
-                    ]
+                    xs = [p[1] for p in group_pts]
+                    ys = [p[2] for p in group_pts]
+                    mx, my = mean(xs), mean(ys)
+                    sx, sy = std(xs), std(ys)
+                    dx, dy = sx >= sy ? (0.5 * max(sx, 1e-6), 0.0) : (0.0, 0.5 * max(sy, 1e-6))
+                    new_seeds = [(mx - dx, my - dy), (mx + dx, my + dy)]
                     deleteat!(curr_centroids, idx_to_split)
                     append!(curr_centroids, new_seeds)
                     continue
@@ -542,11 +545,17 @@ function get_avt_centroids(
             end
         end
 
+        if isempty(violators) && cfg.target > 0 && length(curr_c) <= cfg.target
+            termination_reason = "target_units_reached"
+            break
+        end
+
         curr_mean_density = mean(counts)
         cv_val = std(counts) / (mean(counts) + 1e-9)
-        if last_mean_density > 0.0 &&
-   (abs(curr_mean_density - last_mean_density) < cfg.tolerance ||
-    abs(cv_val - last_cv) < cfg.tolerance)
+        if isempty(violators) && (cfg.target <= 0 || length(curr_c) <= cfg.target) &&
+           last_mean_density > 0.0 &&
+           (abs(curr_mean_density - last_mean_density) < cfg.tolerance ||
+            abs(cv_val - last_cv) < cfg.tolerance)
             termination_reason = "tolerance_reached"
             break
         end

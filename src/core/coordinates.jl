@@ -182,7 +182,7 @@ Returns the values and whether a sign flip was applied.
 function to_positive_down(z::AbstractVector)
     v = Float64.(z)
     isempty(v) && return v, false
-    upward = all(v .<= 0.0) && minimum(abs, v) > 0.0
+    upward = all(v .<= 0.0) && any(v .< 0.0)
     upward && return abs.(v), true
     return v, false
 end

@@ -44,6 +44,8 @@ Subaerial cells (\$z \\ge 0\$) remain unaltered at 0.0 m.
 - `passes::Integer`: Number of smoothing iterations.
 - `alpha::Real`: Relaxation coefficient in \$[0, 1]\$.
 - `h_min::Real`: Minimum water depth threshold in metres (0.0 disables depth thresholding).
+- `h_max::Real`: Maximum water depth threshold in metres (0.0 disables depth capping).
+- `preserve_land::Bool`: Retain original terrestrial elevations for subaerial cells instead of setting them to `0.0`.
 
 # Returns
 - `Matrix{Float64}`: Smoothed elevation grid.
@@ -53,7 +55,8 @@ function smooth_bathymetry(
     passes::Integer = 4,
     alpha::Real = 0.5,
     h_min::Real = 0.0,
-    h_max::Real = 0.0
+    h_max::Real = 0.0,
+    preserve_land::Bool = false
 )
     smoothed = Float64.(collect(field))
     n_lon, n_lat = size(smoothed)
@@ -80,10 +83,11 @@ function smooth_bathymetry(
         smoothed = next
     end
 
+    land_fill = preserve_land ? smoothed : 0.0
     if h_min > 0.0
         smoothed = ifelse.((.!is_land) .& (smoothed .< 0.0), min.(smoothed, -Float64(h_min)),
-                          ifelse.(is_land, 0.0, smoothed))
-    else
+                          ifelse.(is_land, land_fill, smoothed))
+    elseif !preserve_land
         smoothed = ifelse.(is_land, 0.0, smoothed)
     end
     if h_max > 0.0

@@ -179,24 +179,28 @@ end
 """
     scaling_factor_bym2(W::AbstractMatrix)
 
-Computes the BYM2 structured GMRF scaling factor from adjacency matrix `W` by
+Computes the BYM2 structured GMRF scaling factor from a symmetric adjacency matrix `W` by
 constructing the singular ICAR precision matrix `Q = Diagonal(row_sums) - W`
-and evaluating the geometric mean of non-zero eigenvalues (Riebler et al., 2016).
+and evaluating the geometric mean of positive eigenvalues (Riebler et al., 2016).
+Throws `ArgumentError` if `W` is not square or not symmetric.
 """
 function scaling_factor_bym2(W::AbstractMatrix)
-    if size(W, 1) != size(W, 2)
-        error("Adjacency matrix W must be square.")
-    end
-    Q = Diagonal(vec(sum(W, dims=2))) - W
+    size(W, 1) == size(W, 2) || throw(ArgumentError("Adjacency matrix W must be square."))
+    issymmetric(W) || throw(ArgumentError(
+        "scaling_factor_bym2 requires a symmetric adjacency matrix W; " *
+        "row-standardized or directed W produces an asymmetric Q = D - W."
+    ))
+    Q = Diagonal(vec(sum(W, dims = 2))) - W
     return _compute_scaling_factor(Q)
 end
 
 function _compute_scaling_factor(Q_template)
     eigenvalues = eigvals(Symmetric(Matrix(Q_template)))
-    non_zero_eigenvalues = eigenvalues[eigenvalues .> 1e-12]
-    if isempty(non_zero_eigenvalues)
-        return 1.0
-    end
+    isempty(eigenvalues) && return 1.0
+    max_ev = maximum(eigenvalues)
+    tol = max(1e-12, 1e-10 * max_ev)
+    non_zero_eigenvalues = eigenvalues[eigenvalues .> tol]
+    isempty(non_zero_eigenvalues) && return 1.0
     return exp(-mean(log.(non_zero_eigenvalues)))
 end
 

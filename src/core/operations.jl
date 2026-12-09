@@ -122,9 +122,8 @@ Per dimension:
   dataset's variables, `dims`, and `coords`. The selected value is recorded in
   `attrs["selections"]`.
 
-Dimensions not named are returned whole. The result satisfies
-`assert_dataset_invariants`, so a scalar selection reduces the rank everywhere,
-consistently.
+Dimensions not named are returned whole, and a scalar selection reduces the rank
+everywhere consistently.
 """
 function slice(ds::TethysDataset; kwargs...)
     bounded, dropped = _parse_dim_specs(ds, kwargs)
@@ -181,8 +180,10 @@ function _apply_selection(ga::TethysArray, bounded::Dict{Symbol, <:DimSelection}
         sel = get(bounded, d.name, nothing)
         if sel !== nothing
             push!(inds, sel.indices)
-            push!(dims, _with_new_coords(d, d.coords === nothing ? Float64[] :
-                                          d.coords[sel.indices]))
+            new_d = d.coords === nothing ?
+                Dimension(d; size = length(sel.indices), coords = nothing) :
+                _with_new_coords(d, d.coords[sel.indices])
+            push!(dims, new_d)
         elseif haskey(dropped, d.name)
             push!(inds, dropped[d.name].index)   # scalar index: the axis is consumed
         else

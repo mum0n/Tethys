@@ -13,7 +13,7 @@ function backend_capabilities(::ArrowBackend)
     BackendCapabilities(
         read = true,
         write = true,
-        lazy = true,
+        lazy = false,
         chunked = false,
         compression = true
     )
