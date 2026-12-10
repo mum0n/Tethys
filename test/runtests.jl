@@ -1,0 +1,476 @@
+ENV["GKSwstype"] = "100"  # headless GR for plot smoke tests
+
+using Test
+using Dates
+using DataFrames
+using GeoInterface
+using Random
+using Statistics
+
+using Tethys
+using TethysPlots
+using Plots
+using TethysBathy
+
+const TEST_LON = collect(-64.0:0.5:-62.0)
+const TEST_LAT = collect(43.0:0.5:45.0)
+
+# A small deterministic elevation field with land in one corner.
+function synthetic_elevation(; n_lon = 5, n_lat = 5, base = -100.0)
+    return [base - 10.0 * i - j for i in 1:n_lon, j in 1:n_lat]
+end
+
+@testset "TethysBathy" begin
+
+    @testset "Source registry" begin
+        @test bathy_source(:etopo).kind === :gridded
+        @test bathy_source("scotian_shelf").key === :nwa
+        @test :natural_earth in bathy_source_keys(kind = :coastline)
+        @test_throws ArgumentError bathy_source(:not_a_source)
+
+        custom = BathySource(key = :synthetic_source, title = "Synthetic",
+                             kind = :gridded, priority = 5)
+        register_bathy_source!(custom)
+        @test bathy_source(:synthetic_source).title == "Synthetic"
+        unregister_bathy_source!(:synthetic_source)
+        @test_throws ArgumentError bathy_source(:synthetic_source)
+
+        @test_throws ArgumentError register_bathy_source!(
+            BathySource(key = :bad_kind, title = "Bad", kind = :nonsense))
+    end
+
+    @testset "Region algebra" begin
+        r = normalize_region((-60.0, -66.0, 47.0, 42.0))
+        @test r == (-66.0, -60.0, 42.0, 47.0)
+        @test region_contains(r, -63.0, 44.0)
+        @test !region_contains(r, -70.0, 44.0)
+        @test region_intersects(r, (-64.0, -62.0, 43.0, 45.0))
+        @test !region_intersects(r, (-70.0, -68.0, 43.0, 45.0))
+        @test region_intersection(r, (-64.0, -62.0, 43.0, 45.0)) ==
+              (-64.0, -62.0, 43.0, 45.0)
+        @test region_union((-66.0, -63.0, 42.0, 44.0),
+                           (-64.0, -60.0, 43.0, 47.0)) == (-66.0, -60.0, 42.0, 47.0)
+        @test region_center(r) == (-63.0, 44.5)
+        @test region_area_deg2(r) ≈ 30.0
+        @test region_contains_region(r, (-64.0, -62.0, 43.0, 45.0))
+        @test_throws ArgumentError normalize_region((1.0, 1.0, 0.0, 1.0))
+        @test_throws ArgumentError region_axes((-66.0, -60.0, 42.0, 47.0), 10.0)
+
+        lon, lat = region_axes((-66.0, -60.0, 42.0, 47.0), 1.0)
+        @test lon == collect(-66.0:1.0:-60.0)
+        @test lat == collect(42.0:1.0:47.0)
+    end
+
+    @testset "Tiers and configuration" begin
+        @test resolve_tier(:bronze) === :raw
+        @test resolve_tier(:gold) === :derived
+        @test resolve_tier("standardized") === :processed
+        @test_throws ArgumentError resolve_tier(:platinum)
+
+        cfg = assimilation_config(region = (-64.0, -62.0, 43.0, 45.0),
+                                  resolution_deg = 0.05)
+        @test cfg.tier === :derived
+        @test_throws ArgumentError assimilation_config(
+            region = (-64.0, -62.0, 43.0, 45.0), blend = :nonsense)
+
+        path = joinpath(mktempdir(), "assimilation.toml")
+        save_assimilation_config(path, cfg)
+        loaded = load_assimilation_config(path)
+        @test loaded.region == cfg.region
+        @test loaded.resolution_deg == cfg.resolution_deg
+        @test loaded.blend == cfg.blend
+    end
+
+    @testset "Canonical datasets" begin
+        lon = collect(range(-64.0, -62.0, length = 9))
+        lat = collect(range(43.0, 45.0, length = 11))
+        elev = [-(100.0 + i + j) for i in 1:9, j in 1:11]
+        ds = elevation_dataset(elev, lon, lat)
+        e, lo, la = dataset_elevation(ds)
+        @test e ≈ elev
+        @test lo == lon
+        @test la == lat
+        @test dataset_resolution(ds) ≈ lon[2] - lon[1]
+        @test region_from_dataset(ds) == (-64.0, -62.0, 43.0, 45.0)
+        @test !is_coastline_dataset(ds)
+        @test dataset_variables(ds) == ["elevation"]
+        @test_throws ArgumentError elevation_dataset(elev, lon, lat[1:5])
+    end
+
+    @testset "Native-resolution soundings and coverage policy" begin
+        @test high_resolution_coverage((-66.0, -60.0, 42.0, 47.0)) == :nwa
+        @test high_resolution_coverage((-120.0, -110.0, 30.0, 40.0)) === nothing
+        @test source_covers(:nwa, (-66.0, -60.0, 42.0, 47.0))
+        @test !source_covers(:nwa, (-120.0, -110.0, 30.0, 40.0))
+        @test source_covers(:etopo, (-120.0, -110.0, 30.0, 40.0))
+        @test is_high_resolution_source(:nwa)
+        @test !is_high_resolution_source(:etopo)
+        @test NATIVE_NWA_RESOLUTION_DEG == 15.0 / 3600.0
+
+        binned = bin_point_field(
+            [0.0, 0.01, 0.2], [0.0, 0.01, 0.2], [-10.0, -30.0, -20.0],
+            collect(0.0:0.1:0.2), collect(0.0:0.1:0.2))
+        @test binned.elevation[1, 1] == -20.0   # mean of -10 and -30
+        @test binned.elevation[3, 3] == -20.0
+        @test binned.counts[1, 1] == 2
+        @test isnan(binned.elevation[2, 2])
+        @test binned.n_filled == 2
+
+        repo = BathyRepository(root = mktempdir())
+        df = DataFrame(
+            geometry = [GeoInterface.Point(0.0, 0.0),
+                        GeoInterface.Point(0.1, 0.1),
+                        GeoInterface.Point(0.2, 0.2)],
+            z = [-10.0, -20.0, -30.0],
+        )
+        table_path = joinpath(repo.root, "soundings.parquet")
+        write_data(table_path, df; backend = :geoparquet, overwrite = true)
+        product = seed_soundings!(
+            repo; path = table_path, source = :multibeam, key = :seeded_test,
+            resolution_deg = 0.1, region = (0.0, 0.2, 0.0, 0.2), verbose = false)
+        @test has_product(repo, :seeded_test)
+        @test product.meta.region == (0.0, 0.2, 0.0, 0.2)
+        @test product.meta.vertical_datum == BATHY_SOURCES[:multibeam].vertical_datum
+        e, _, _ = dataset_elevation(product.data)
+        @test e[1, 1] == -10.0
+        @test e[2, 2] == -20.0
+        @test e[3, 3] == -30.0
+    end
+
+    @testset "Lakehouse location" begin
+        root = bathy_store_root()
+        @test isabspath(root)
+        @test endswith(normpath(root), joinpath("lakehouse", "TethysBathy"))
+        @test bathy_store_path("raw") == joinpath(root, "raw")
+        @test product_extension(:coastline) == ".parquet"
+        @test product_extension(:gridded) == ".zarr"
+    end
+
+    @testset "Repository round trip" begin
+        repo = BathyRepository(root = mktempdir())
+        ds = elevation_dataset(synthetic_elevation(), TEST_LON, TEST_LAT)
+        meta = BathyProductMeta(
+            key = :synthetic_bathy, source = :etopo, kind = :gridded,
+            tier = :processed, variables = ["elevation"], vertical_datum = "MSL",
+        )
+        product = store_product!(repo, BathyProduct(meta, ds))
+        @test has_product(repo, :synthetic_bathy)
+        @test !isempty(product.meta.checksum)
+        @test product.meta.region == (-64.0, -62.0, 43.0, 45.0)
+        @test endswith(product.meta.location, joinpath("processed", "synthetic_bathy.zarr"))
+
+        loaded = load_product(repo, :synthetic_bathy)
+        e, _, _ = dataset_elevation(loaded.data)
+        @test e ≈ dataset_elevation(ds)[1]
+
+        @test nrow(repository_table(repo)) == 1
+        summary = repository_summary(repo)
+        @test summary.n_products == 1
+        @test summary.by_tier["processed"] == 1
+        @test summary.total_bytes > 0
+
+        # A second store under the same key is refused, not silently replaced.
+        @test_throws ArgumentError store_product!(repo, BathyProduct(meta, ds))
+
+        # Corrupting the artefact must be caught by the checksum guard.
+        zarr_var_path = joinpath(product.meta.location, "elevation")
+        chunk = first(filter(f -> !startswith(f, "."),
+                             readdir(zarr_var_path; join = true)))
+        write(chunk, UInt8[0x00])
+        @test_throws ArgumentError load_product(repo, :synthetic_bathy)
+
+        @test remove_product!(repo, :synthetic_bathy; delete_files = true)
+        @test !has_product(repo, :synthetic_bathy)
+    end
+
+    @testset "Trackline parsing and gridding" begin
+        path = joinpath(mktempdir(), "soundings.csv")
+        open(path, "w") do io
+            write(io, "# lon,lat,z\n")
+            write(io, "lon,lat,z\n")
+            write(io, "-63.5,44.0,-100\n")
+            write(io, "-63.4,44.1,-200\n")
+            write(io, "-63.5,44.0,-300\n")
+        end
+        df = read_trackline_table(path)
+        @test nrow(df) == 3
+        @test df.elevation == [-100.0, -200.0, -300.0]
+
+        lon = [-63.6, -63.5, -63.4]
+        lat = [44.0, 44.1]
+        grid = grid_trackline_points(df, lon, lat)
+        @test grid[2, 1] == -200.0   # mean of -100 and -300 in one cell
+        @test grid[3, 2] == -200.0
+        @test isnan(grid[1, 1])
+
+        @test_throws ArgumentError read_trackline_table(joinpath(mktempdir(), "absent.csv"))
+    end
+
+    @testset "Harmonization and merging" begin
+        lon_a = [-66.0, -65.0, -64.0]
+        lat_a = [43.0, 44.0, 45.0]
+        elev_a = fill(-100.0, 3, 3)
+        elev_a[1, 1] = -500.0
+        a = elevation_dataset(elev_a, lon_a, lat_a)
+
+        lon_b = [-66.0, -64.0]
+        lat_b = [43.0, 45.0]
+        b = elevation_dataset(fill(-200.0, 2, 2), lon_b, lat_b)
+
+        cfg = assimilation_config(region = (-66.0, -64.0, 43.0, 45.0),
+                                  resolution_deg = 1.0)
+        ha = harmonize_elevation(a, cfg; datum = "MSL")
+        hb = harmonize_elevation(b, cfg; datum = "MSL")
+        @test size(ha.elevation) == (3, 3)
+        @test ha.coverage ≈ 1.0
+
+        layers = [
+            BathyLayer(:a, ha.elevation, 10, 1.0, "MSL"),
+            BathyLayer(:b, hb.elevation, 20, 1.0, "MSL"),
+        ]
+        m = merge_layers(layers; blend = :priority)
+        @test m.source_index[1, 1] == 2       # b has the higher priority
+        @test m.elevation[3, 3] == -200.0
+        @test m.counts[:b] == 9
+
+        mw = merge_layers(layers; blend = :mean)
+        @test mw.elevation[1, 1] ≈ (-500.0 + -200.0) / 2
+
+        md = merge_layers(layers; blend = :maximum_depth)
+        @test md.elevation[1, 1] == -500.0
+
+        @test coverage_fraction(layers) ≈ 1.0
+
+        @test isempty(datum_conflicts(["MSL", "MSL"], cfg))
+        @test datum_conflicts(["MSL", "Chart Datum"], cfg) == ["Chart Datum", "MSL"]
+        cfg.datum_offsets["Chart Datum"] = 2.0
+        @test datum_conflicts(["MSL", "Chart Datum"], cfg) == ["MSL"]
+        cfg.datum_offsets["MSL"] = 0.0
+        @test isempty(datum_conflicts(["MSL", "Chart Datum"], cfg))
+        @test datum_offset(cfg, "Chart Datum") == 2.0
+    end
+
+    @testset "Quality control" begin
+        z = fill(-100.0, 11, 11)
+        z[6, 6] = 900.0
+        q = qa_bathymetry(z; despike_threshold = 50.0, fill_missing = false)
+        @test q.report.n_despiked == 1
+        @test q.elevation[6, 6] ≈ -100.0
+
+        z2 = fill(-100.0, 5, 5)
+        z2[1, 1] = -20_000.0
+        z2[2, 2] = 50.0
+        lim = enforce_depth_limits(z2; min_depth = 0.0, max_depth = 5000.0)
+        @test isnan(lim.elevation[1, 1])
+        @test lim.elevation[2, 2] == 0.0
+        @test lim.report.n_too_deep == 1
+        @test lim.report.n_land_clamped == 1
+        @test_throws ArgumentError enforce_depth_limits(
+            z2; max_depth = 5000.0, on_violation = :error)
+
+        gap = fill(-50.0, 5, 5)
+        gap[3, 3] = NaN
+        filled = fill_missing_elevation(gap)
+        @test filled.elevation[3, 3] ≈ -50.0
+        @test filled.n_filled == 1
+        @test_throws ArgumentError fill_missing_elevation(fill(NaN, 3, 3))
+    end
+
+    @testset "Coastline operations" begin
+        ring = coastline_ring([0, 1, 1, 0, 0], [0, 0, 1, 1, 0];
+                              name = "island", code = :island)
+        @test is_closed_ring(ring)
+        open_ring = coastline_ring([0, 1, 2], [0, 1, 2])
+        @test !is_closed_ring(open_ring)
+        @test is_closed_ring(close_ring(open_ring))
+        @test ring_bounds(ring) == (0.0, 1.0, 0.0, 1.0)
+
+        ds = coastline_dataset([ring])
+        @test is_coastline_dataset(ds)
+        rings2 = coastline_rings(ds)
+        @test length(rings2) == 1
+        @test rings2[1].lons == ring.lons
+        @test coastline_region(ds) == (0.0, 1.0, 0.0, 1.0)
+
+        mask = land_mask([-0.5, 0.5, 1.5], [-0.5, 0.5, 1.5], [ring])
+        @test mask.mask[2, 2]
+        @test count(mask.mask) == 1
+        @test land_fraction([-0.5, 0.5, 1.5], [-0.5, 0.5, 1.5], [ring]) ≈ 1 / 9
+
+        @test haversine_km(0, 0, 0, 1) ≈ 111.19 atol = 0.1
+        @test distance_to_coast(0.5, 1.5, [ring]) ≈ 55.6 atol = 1.0
+        @test nearest_coast_point(0.5, 1.5, [ring]).lat ≈ 1.0
+        @test coastline_length_km([ring]) > 0
+
+        line = coastline_ring([0, 0.5, 1.0, 2.0], [0, 0, 0, 0])
+        @test length(simplify_ring(line; tolerance = 0.1).lons) == 2
+        @test length(simplify_rings([line]; tolerance = 0.1)[1].lons) == 2
+
+        @test ring_signature(ring) ==
+              ring_signature(coastline_ring(ring.lons .+ 1e-9, ring.lats))
+        merged = merge_rings([ring], [ring, open_ring])
+        @test length(merged) == 2
+
+        kept = filter_rings_by_region([ring, open_ring], (1.5, 3.0, 1.5, 3.0))
+        @test length(kept) == 1
+        @test kept[1].code == :coastline
+    end
+
+    @testset "Assimilation pipeline" begin
+        root = mktempdir()
+        repo = BathyRepository(root = root)
+        lon = collect(-64.0:0.05:-62.0)
+        lat = collect(43.0:0.05:45.0)
+        elev = [-(100.0 + 50 * sin(i / 10) + j) for i in eachindex(lon),
+                j in eachindex(lat)]
+        ds = elevation_dataset(elev, lon, lat;
+                               attrs = Dict("vertical_datum" => "MSL"))
+        src_path = joinpath(root, "local_multibeam.zarr")
+        save_dataset(src_path, ds; backend = :zarr, overwrite = true)
+
+        cfg = assimilation_config(
+            region = (-64.0, -62.0, 43.0, 45.0), resolution_deg = 0.1,
+            sources = [:multibeam], key = :test_assim,
+            min_depth = 0.0, max_depth = 6000.0,
+        )
+        product = assimilate_bathymetry(
+            repo; config = cfg, paths = Dict(:multibeam => src_path), verbose = false)
+        @test has_product(repo, :test_assim)
+        @test product.meta.tier === :derived
+        @test product.meta.derived_from == [:multibeam]
+        e, lo, la = dataset_elevation(product.data)
+        @test size(e) == (21, 21)
+        @test lo == collect(-64.0:0.1:-62.0)
+        @test all(isfinite, e)
+        @test haskey(product.data.attrs, "quality_control")
+        @test haskey(product.data.attrs, "source_contributions")
+
+        # Explicitly requesting a source with no archive must fail, not fall back.
+        bad = assimilation_config(
+            region = (-64.0, -62.0, 43.0, 45.0), resolution_deg = 0.1,
+            sources = [:gebco], key = :bad_assim,
+        )
+        @test_throws ArgumentError assimilate_bathymetry(
+            repo; config = bad, verbose = false)
+    end
+
+    @testset "Coastline assimilation and storage" begin
+        repo = BathyRepository(root = mktempdir())
+        product = assimilate_coastline(
+            repo; region = (-66.0, -59.0, 42.0, 47.0), sources = [:bundled],
+            verbose = false)
+        @test has_product(repo, :coastline)
+        @test product.meta.kind === :coastline
+        @test !isempty(coastline_rings(product.data))
+
+        reloaded = load_product(repo, :coastline)
+        rings = coastline_rings(reloaded.data)
+        @test !isempty(rings)
+        @test all(r -> length(r.lons) == length(r.lats), rings)
+
+        bundle = coastline_bundle(
+            repo; region = (-66.0, -59.0, 42.0, 47.0), sources = [:bundled])
+        @test !isempty(bundle)
+    end
+
+    @testset "Consumer resolution" begin
+        repo = BathyRepository(root = mktempdir())
+        ds = elevation_dataset(synthetic_elevation(), TEST_LON, TEST_LAT)
+        meta = BathyProductMeta(
+            key = :res_grid, source = :etopo, kind = :gridded,
+            tier = :processed, variables = ["elevation"],
+            resolution_deg = 0.5,
+        )
+        store_product!(repo, BathyProduct(meta, ds); priority = 10)
+
+        sliced = resolve_bathymetry(
+            region = (-63.5, -62.5, 43.5, 44.5), repo = repo, verbose = false)
+        @test region_from_dataset(sliced) == (-63.5, -62.5, 43.5, 44.5)
+
+        field = resolve_bathymetry_field(
+            region = (-64.0, -62.0, 43.0, 45.0), repo = repo, verbose = false)
+        @test field.source == :etopo
+        @test field.elevation ≈ dataset_elevation(ds)[1]
+
+        # An explicit source restricts the repository search to it.
+        @test TethysBathy._best_covering_entry(
+            repo, (-64.0, -62.0, 43.0, 45.0); source = :nwa) === nothing
+        @test TethysBathy._best_covering_entry(
+            repo, (-64.0, -62.0, 43.0, 45.0); source = :etopo) !== nothing
+
+        # A resolution request no finer than the stored product still resolves.
+        coarse = resolve_bathymetry(
+            region = (-63.0, -62.5, 44.0, 44.5), repo = repo,
+            resolution_deg = 1.0, verbose = false)
+        @test region_from_dataset(coarse) == (-63.0, -62.5, 44.0, 44.5)
+
+        ring = coastline_ring([0, 1, 1, 0, 0], [0, 0, 1, 1, 0])
+        cmeta = BathyProductMeta(
+            key = :res_coast, source = :natural_earth, kind = :coastline,
+            tier = :derived, variables = ["name", "code", "geometry"],
+        )
+        store_product!(repo, BathyProduct(cmeta, coastline_dataset([ring])))
+        rings = resolve_coastline(
+            region = (-0.5, 1.5, -0.5, 1.5), repo = repo, verbose = false)
+        @test length(rings) == 1
+
+        empty_repo = BathyRepository(root = mktempdir())
+        @test_throws ArgumentError resolve_coastline(repo = empty_repo)
+    end
+
+    @testset "Legacy migration and deduplication" begin
+        repo = BathyRepository(root = mktempdir())
+        legacy_root = mktempdir()
+        ds = elevation_dataset(synthetic_elevation(), TEST_LON, TEST_LAT)
+        first_path = joinpath(legacy_root, "bathymetry_legacy.zarr")
+        save_dataset(first_path, ds; backend = :zarr, overwrite = true)
+        cp(first_path, joinpath(legacy_root, "bathymetry_legacy_copy.zarr");
+           force = true)
+
+        discovered = discover_legacy_products([legacy_root])
+        @test length(discovered) == 2
+        @test all(p -> p.kind === :bathymetry, discovered)
+
+        products = migrate_legacy_products!(repo, [legacy_root]; verbose = false)
+        @test length(products) == 2
+
+        report = consolidate_duplicates!(repo)
+        @test report.n_duplicates == 1
+        @test report.reclaimed_bytes > 0
+        active = [e for e in values(repository_catalog(repo).entries) if e.active]
+        @test length(active) == 1
+
+        # A second repository merges into the first without duplicating keys.
+        other = BathyRepository(root = mktempdir())
+        merge_repository!(other, repo)
+        @test length(values(repository_catalog(other).entries)) == 1
+        merged = merge_repository!(other, repo)
+        @test merged.n_copied == 0
+        @test merged.n_skipped == 1
+    end
+
+    @testset "Plotting" begin
+        ds = elevation_dataset(synthetic_elevation(), TEST_LON, TEST_LAT)
+        p = plot_bathymetry(ds; hillshade = true, contours = true)
+        @test p isa Plots.Plot
+
+        ring = coastline_ring([0, 1, 1, 0, 0.0], [0, 0, 1, 1, 0.0])
+        @test plot_coastline([ring]) isa Plots.Plot
+        @test plot_bathymetry(TEST_LON, TEST_LAT, synthetic_elevation();
+                              coastline = [ring]) isa Plots.Plot
+
+        shade = bathymetry_hillshade(synthetic_elevation())
+        @test size(shade) == (5, 5)
+        @test all(v -> isfinite(v) ? (0.0 <= v <= 1.0) : true, shade)
+
+        repo = BathyRepository(root = mktempdir())
+        ds2 = elevation_dataset(synthetic_elevation(), TEST_LON, TEST_LAT)
+        meta = BathyProductMeta(key = :plot_product, source = :etopo,
+                                kind = :gridded, tier = :derived)
+        store_product!(repo, BathyProduct(meta, ds2))
+        @test plot_bathymetry(repo, :plot_product) isa Plots.Plot
+        collection = plot_repository(repo)
+        @test haskey(collection, :plot_product)
+    end
+
+end

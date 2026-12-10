@@ -1,0 +1,16 @@
+# ==============================================================================
+#  TethysBathy/default_storage.toml -- local bathymetry repository (user-editable)
+# ==============================================================================
+#
+#  Central repository for bathymetric and coastline products shared across the
+#  Tethys ecosystem. The path is resolved relative to the TethysBathy package
+#  directory, so a relative value is stable regardless of the caller's working
+#  directory.
+# ==============================================================================
+
+[storage]
+# Repository root holding the raw / processed / derived tiers.
+store_root = "../lakehouse/TethysBathy"
+
+# Verify SHA-256 digests recorded in the catalog before products are reused.
+verify_checksum = true

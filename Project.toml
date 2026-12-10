@@ -1,0 +1,44 @@
+name = "TethysBathy"
+uuid = "2efb55ec-9b79-4990-8a0a-a9567198e9e8"
+version = "0.1.0"
+authors = ["Jae S. Choi <choi.jae.seok@gmail.com>"]
+
+[deps]
+DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+GeoInterface = "cf35fbd7-0cd7-5166-be24-54bfbe79505f"
+Interpolations = "a98d9a8b-a2ab-59e6-89dd-64a1c18fca59"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
+Tethys = "013929ef-fbce-4b30-8473-b78df773f4d1"
+TethysPlots = "0e2c882d-e859-4e84-bf15-b0abe2d12c71"
+
+[sources]
+Tethys = {path = "../Tethys"}
+TethysPlots = {path = "../TethysPlots"}
+
+[compat]
+DataFrames = "1"
+Dates = "1"
+GeoInterface = "1.6"
+Interpolations = "0.15, 0.16"
+JSON = "0.21, 1"
+LinearAlgebra = "1"
+Random = "1"
+SHA = "1"
+Statistics = "1"
+TOML = "1"
+Tethys = "0.1"
+TethysPlots = "0.1"
+julia = "1.10"
+
+[extras]
+Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Plots", "Test"]
