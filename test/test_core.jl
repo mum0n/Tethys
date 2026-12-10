@@ -181,3 +181,28 @@
         end
     end
 
+
+@testset "Regrid a 2D field along one axis" begin
+    # Regression: _resample_linear built the trailing index tuple with vector
+    # addition ([1] + [I...]) instead of concatenation, so every 2D regrid
+    # raised a BoundsError on the index tuple.
+    lon = [0.0, 1.0, 2.0]
+    lat = [0.0, 1.0]
+    dlon = Dimension(name = :lon, size = 3, coords = lon, units = "degrees_east")
+    dlat = Dimension(name = :lat, size = 2, coords = lat, units = "degrees_north")
+    crs = CoordinateSystem(crs = "EPSG:4326")
+    values = [Float64(i + 10j) for i in 1:3, j in 1:2]
+    ds = TethysDataset(
+        Dict("elevation" => TethysArray(values, (dlon, dlat), crs)),
+        Dict(:lon => TethysArray(lon, (dlon,), crs),
+             :lat => TethysArray(lat, (dlat,), crs)),
+        Dict(:lon => dlon, :lat => dlat);
+        crs = crs)
+
+    bilinear = regrid_dataset_regular(ds; lon = [0.5, 1.5], lat = [0.5])
+    @test bilinear.variables["elevation"].data ≈ [16.5; 17.5;;]
+
+    nearest = regrid_dataset_regular(ds; lon = [0.4, 1.6], lat = [0.6],
+                                     method = :nearest)
+    @test nearest.variables["elevation"].data ≈ [21.0; 23.0;;]
+end

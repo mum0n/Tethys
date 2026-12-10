@@ -680,10 +680,10 @@ function _resample_linear(data, dim::Int, src::Vector{Float64}, tgt::Vector{Floa
     nout = length(tgt)
     tail_size = size(dp)[2:end]
     out = Array{eltype(data)}(undef, nout, tail_size...)
-    for I in Iterators.product(ntuple(_ -> 1, d-1)...)
-        idxs = Tuple([1] + [I...])
-        line = view(dp, :, ntuple(k -> idxs[k+1], d-1)...)
-        out[:, ntuple(k -> idxs[k+1], d-1)...] = _interp1d(line, src, tgt)
+    for I in Iterators.product(axes(dp)[2:end]...)
+        idxs = (1, I...)
+        line = view(dp, :, idxs[2:end]...)
+        out[:, idxs[2:end]...] = _interp1d(line, src, tgt)
     end
     invperm = zeros(Int, d)
     for (i, p) in enumerate(perm)
