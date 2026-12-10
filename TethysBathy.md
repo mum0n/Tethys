@@ -103,6 +103,8 @@ TethysBathy/
 │   │   ├── regions.jl        # geographic window algebra
 │   │   ├── datasets.jl       # canonical elevation/coastline containers
 │   │   └── config.jl         # validation and TOML persistence
+│   ├── derived/
+│   │   └── terrain.jl        # depth, slope, curvature, variability, range
 │   ├── storage/
 │   │   ├── lakehouse.jl      # store root resolution
 │   │   ├── repository.jl     # catalog-backed product store
@@ -340,6 +342,77 @@ $$
 Mixing chart datum and mean sea level without a correction would bias every
 depth by the local tidal range, and a plausible-looking product is worse than
 a failed run.
+
+## Derived terrain fields
+
+After assimilation, products carry a labelled terrain group computed once and
+read by name from sister projects:
+
+$$
+h = \max(0, -z), \qquad
+\beta = \arctan\sqrt{(\partial_x z)^2 + (\partial_y z)^2}, \qquad
+\kappa = \nabla^2 z,
+$$
+
+with metric spacing $\Delta x_j = 111\,320\cos\varphi_j\,\Delta\lambda$ and
+$\Delta y = 110\,570\,\Delta\varphi$. Local variability over an odd window
+$W$ of radius $r$ is
+
+$$
+\rho = \operatorname{sd}_{W}(h), \qquad
+\varrho = \max_{W} h - \min_{W} h.
+$$
+
+The spatial range grows $r$ over a radii list, bins the empirical
+semivariogram
+
+$$
+\hat\gamma(\ell) = \frac{1}{2N(\ell)}\sum_{|x_i - x_j| \in \ell}(z_i - z_j)^2,
+$$
+
+normalizes it by the window variance
+$\hat\sigma^2 = \overline{z^2} - \bar z^2$, and fits a Matérn correlation.
+The practical range is the distance where the normalized semivariogram reaches
+0.95, accepted once it stabilizes across radii and the sill is sampled. The
+normalizing variance is stored with the range. Sliding-window averages are box
+convolutions evaluated with summed-area tables, so each cell-lag pair costs
+constant time; the full lag set still makes the estimate expensive, and it is
+computed on request rather than by default.
+
+Two estimators are available. The exact one convolves each lag's squared
+difference with the box kernel. The tile-FFT one partitions the grid into
+tiles and obtains each tile's full autocorrelation from one 2D transform pair,
+
+$$
+C(\mathbf{h}) = \mathcal{F}^{-1}\!\left(|\mathcal{F}(z)|^2\right),
+\qquad
+\gamma(\mathbf{h}) = C(\mathbf{0}) - C(\mathbf{h}),
+$$
+
+with valid-pair counts from the transform of the tile mask. The tile estimate
+is assigned to the tile centre and spread to cells by nearest centre, trading
+per-cell resolution for two transforms per tile. The test suite validates the
+tile estimator against the exact one on a stationary field.
+
+Fields are requested by name from another project:
+
+```julia
+using TethysBathy
+
+repo = BathyRepository()
+terrain = request_terrain(repo, (-64.0, -62.0, 43.0, 45.0);
+                          variables = [:depth, :slope, :curvature, :range_km],
+                          range_options = (method = :tile_fft, tile_size = 401))
+terrain.fields[:slope]          # precomputed if stored, else computed on the subset
+terrain.fields[:local_variance] # stored with the range estimate
+
+ensure_terrain!(repo, :nwa_15arcsec; variables = [:slope, :curvature])
+```
+
+`request_terrain` resolves the best stored product covering the region (or
+acquires one), slices it, and reads or computes each requested field;
+`ensure_terrain!` persists fields into the product. The low-level entry points
+are `terrain_derivatives(...)` and `local_spatial_range(...)`.
 
 # Assimilation
 

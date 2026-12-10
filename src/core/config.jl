@@ -59,6 +59,13 @@ function validate_assimilation_config(config::AssimilationConfig)
         "smooth_passes must be non-negative; got $(config.smooth_passes)."))
     config.despike_threshold >= 0.0 || throw(ArgumentError(
         "despike_threshold must be non-negative; got $(config.despike_threshold)."))
+    for name in config.terrain_variables
+        name in QUERYABLE_TERRAIN_VARIABLES || throw(ArgumentError(
+            "Unknown terrain variable $(repr(name)). Declared: " *
+            join(QUERYABLE_TERRAIN_VARIABLES, ", ") * "."))
+    end
+    config.terrain_window >= 1 && isodd(config.terrain_window) || throw(ArgumentError(
+        "terrain_window must be a positive odd integer; got $(config.terrain_window)."))
     resolve_tier(config.tier)
     return config
 end
@@ -106,6 +113,8 @@ function _config_table(config::AssimilationConfig)
         "despike_threshold" => config.despike_threshold,
         "fill_missing" => config.fill_missing,
         "method" => string(config.method),
+        "terrain_variables" => string.(config.terrain_variables),
+        "terrain_window" => config.terrain_window,
     )
 end
 
@@ -138,7 +147,7 @@ function load_assimilation_config(path::AbstractString)
         "region", "resolution_deg", "sources", "varname", "blend", "priority",
         "weights", "datum_offsets", "min_depth", "max_depth", "smooth_passes",
         "smooth_alpha", "key", "tier", "force", "despike_threshold",
-        "fill_missing", "method",
+        "fill_missing", "method", "terrain_variables", "terrain_window",
     ])
     unknown = sort!(setdiff(collect(keys(table)), collect(known)))
     isempty(unknown) || throw(ArgumentError(
@@ -173,6 +182,10 @@ function load_assimilation_config(path::AbstractString)
         despike_threshold = Float64(get(table, "despike_threshold", 0.0)),
         fill_missing = Bool(get(table, "fill_missing", true)),
         method = Symbol(get(table, "method", "bilinear")),
+        terrain_variables = Symbol[Symbol(s) for s in get(
+            table, "terrain_variables",
+            ["depth", "slope", "curvature", "roughness", "relief"])],
+        terrain_window = Int(get(table, "terrain_window", 3)),
     )
     return validate_assimilation_config(config)
 end

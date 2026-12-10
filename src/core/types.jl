@@ -200,6 +200,10 @@ Settings for one bathymetry or coastline assimilation run.
   is treated as a spike, in metres. Zero disables the test.
 - `fill_missing::Bool`: fill cells with no source coverage from neighbours.
 - `method::Symbol`: regridding method, `:bilinear` or `:nearest`.
+- `terrain_variables::Vector{Symbol}`: terrain fields computed and stored with
+  the assimilated elevation (`TERRAIN_VARIABLES`); empty disables them.
+- `terrain_window::Int`: odd moving-window size for the local variability
+  fields.
 """
 @kwdef mutable struct AssimilationConfig
     region::BathyRegion = (-66.0, -58.0, 42.0, 47.0)
@@ -220,4 +224,7 @@ Settings for one bathymetry or coastline assimilation run.
     despike_threshold::Float64 = 0.0
     fill_missing::Bool = true
     method::Symbol = :bilinear
+    terrain_variables::Vector{Symbol} = [:depth, :slope, :curvature,
+                                         :roughness, :relief]
+    terrain_window::Int = 3
 end

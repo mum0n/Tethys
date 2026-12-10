@@ -33,7 +33,9 @@ using JSON
 using LinearAlgebra
 using Random
 using SHA
+using SpecialFunctions
 using Statistics
+using FFTW
 using TOML
 
 using Tethys
@@ -84,6 +86,12 @@ include("assimilation/pipeline.jl")
 # ==============================================================================
 
 include("resolve.jl")
+
+# ==============================================================================
+# Derived terrain fields
+# ==============================================================================
+
+include("derived/terrain.jl")
 
 # ==============================================================================
 # Plotting
@@ -166,6 +174,13 @@ export
     tier_rank, resolve_bathymetry, resolve_bathymetry_field, resolve_coastline,
     bundled_coastline, high_resolution_coverage, source_covers,
     is_high_resolution_source, NATIVE_NWA_RESOLUTION_DEG,
+
+    # Terrain derivatives
+    TERRAIN_VARIABLES, SPATIAL_RANGE_VARIABLES, QUERYABLE_TERRAIN_VARIABLES,
+    LOCAL_VARIABILITY_VARIABLES, TERRAIN_UNITS,
+    grid_metric_spacing, elevation_gradient, elevation_laplacian,
+    local_roughness, local_relief, local_spatial_range, terrain_derivatives,
+    add_terrain!, ensure_terrain!, request_terrain,
 
     # Plotting (methods on TethysPlots generics)
     plot_bathymetry, plot_coastline, makie_bathymetry, makie_coastline,

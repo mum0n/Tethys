@@ -79,6 +79,7 @@ end
         @test loaded.region == cfg.region
         @test loaded.resolution_deg == cfg.resolution_deg
         @test loaded.blend == cfg.blend
+        @test loaded.terrain_variables == cfg.terrain_variables
     end
 
     @testset "Canonical datasets" begin
@@ -135,6 +136,162 @@ end
         @test e[1, 1] == -10.0
         @test e[2, 2] == -20.0
         @test e[3, 3] == -30.0
+    end
+
+    @testset "Terrain derivatives" begin
+        lon = collect(0.0:0.01:0.5)
+        lat = collect(40.0:0.01:40.5)
+        # A zonal ramp: elevation falls 100 m per degree of longitude. The
+        # metric gradient then depends only on the row's latitude spacing.
+        elevation = [-100.0 * (λ - lon[1]) for λ in lon, φ in lat]
+
+        fields = terrain_derivatives(elevation, lon, lat)
+        @test Set(keys(fields)) == Set(collect(TERRAIN_VARIABLES))
+        @test all(fields[:depth] .>= 0)
+        dx, _ = grid_metric_spacing(lon, lat)
+        expected_slope = [atan(100.0 * (lon[2] - lon[1]) / dx[j]) * 180.0 / π
+                          for j in 1:length(lat)]
+        for j in eachindex(lat)
+            @test all(isapprox.(fields[:slope][2:end-1, j], expected_slope[j];
+                                atol = 1e-9))
+        end
+        @test all(abs.(fields[:curvature][2:end-1, 2:end-1]) .< 1e-12)
+
+        flat = terrain_derivatives(fill(-100.0, 5, 5),
+                                   collect(1.0:5.0), collect(1.0:5.0))
+        @test all(flat[:roughness] .== 0.0)
+        @test all(flat[:relief] .== 0.0)
+        @test all(abs.(flat[:curvature]) .< 1e-10)
+
+        pit = fill(-100.0, 11, 11)
+        pit[6, 6] = -200.0
+        pit_fields = terrain_derivatives(pit, collect(1.0:11.0), collect(1.0:11.0))
+        @test pit_fields[:curvature][6, 6] > 0
+
+        @test_throws ArgumentError terrain_derivatives(
+            elevation, lon, lat; variables = (:colour,))
+        @test_throws ArgumentError terrain_derivatives(
+            elevation, lon, lat; window = 2)
+
+        ds = elevation_dataset(elevation, lon, lat)
+        derived = terrain_derivatives(ds)
+        @test haskey(derived.variables, "depth")
+        @test derived.variables["slope"].attrs["units"] == "degrees"
+        add_terrain!(ds; variables = [:depth, :slope])
+        @test haskey(ds.variables, "slope")
+        @test ds.attrs["terrain_variables"] == "depth,slope"
+
+        repo = BathyRepository(root = mktempdir())
+        meta = BathyProductMeta(key = :terrain_test, source = :etopo,
+                                kind = :gridded, tier = :processed,
+                                variables = ["elevation"])
+        store_product!(repo, BathyProduct(meta, elevation_dataset(elevation, lon, lat)))
+        ensured = ensure_terrain!(repo, :terrain_test; variables = [:slope],
+                                  verbose = false)
+        @test haskey(ensured.data.variables, "slope")
+        @test haskey(load_product(repo, :terrain_test).data.variables, "slope")
+
+        requested = request_terrain(
+            repo, (0.1, 0.4, 40.1, 40.4);
+            variables = [:slope, :curvature], verbose = false)
+        @test haskey(requested.fields, :slope)
+        @test haskey(requested.fields, :curvature)
+        @test size(requested.fields[:curvature]) == (length(requested.lon),
+                                                     length(requested.lat))
+
+        # Local spatial range: a periodic depth field has a finite range; a
+        # constant field has no variance and therefore no range.
+        n = 41
+        rlon = collect(range(0.0, 0.4, length = n))
+        rlat = collect(range(0.0, 0.4, length = n))
+        wave = [-200.0 + 100.0 * sin(2π * (λ * 111.32) / 20.0)
+                for λ in rlon, φ in rlat]
+        estimate = local_spatial_range(wave, rlon, rlat;
+                                       radii = (2, 4, 8, 12), n_bins = 10)
+        interior_range = estimate.range_km[10:end-9, 10:end-9]
+        @test any(isfinite, interior_range)
+        @test all(v -> !isfinite(v) || (1.0 < v < 40.0), interior_range)
+        @test any(isfinite, estimate.local_variance)
+        @test any(isfinite, estimate.matern_nu)
+        @test all(v -> !isfinite(v) || v >= 0, estimate.local_sd)
+
+        constant = local_spatial_range(fill(-100.0, 11, 11),
+                                       collect(1.0:11.0), collect(1.0:11.0);
+                                       radii = (2, 4))
+        @test all(isnan, constant.range_km)
+        @test all(isnan, constant.local_variance)
+
+        ranged = terrain_derivatives(ds; variables = [:range_km],
+                                     range_options = (radii = (2, 4),))
+        @test haskey(ranged.variables, "range_km")
+        @test haskey(ranged.variables, "local_variance")
+        @test !haskey(ranged.variables, "local_sd")
+        sd = terrain_derivatives(ds; variables = [:local_sd],
+                                 range_options = (radii = (2, 4),))
+        @test haskey(sd.variables, "local_sd")
+        @test_throws ArgumentError terrain_derivatives(
+            elevation, lon, lat; variables = (:range_km,),
+            range_options = (radii = (-1,),))
+
+        # Tile-FFT estimator agrees with the exact sliding-window estimator on
+        # a field whose correlation length is well below the window sizes,
+        # and degrades to NaN where there is no variance.
+        tiled_wave = local_spatial_range(wave, rlon, rlat;
+                                        radii = (2, 4, 8, 12), n_bins = 10,
+                                        method = :tile_fft, tile_size = 21)
+        @test all(v -> !isfinite(v) || (1.0 < v < 40.0), tiled_wave.range_km)
+
+        rng = MersenneTwister(3)
+        noise = randn(rng, 41, 41)
+        kernel = [exp(-((i - 4)^2 + (j - 4)^2) / (2 * 3.0^2)) for i in 1:7, j in 1:7]
+        kernel ./= sum(kernel)
+        smooth = zeros(41, 41)
+        for j in 1:41, i in 1:41
+            acc = 0.0
+            for jj in 1:7, ii in 1:7
+                a = i + ii - 4
+                b = j + jj - 4
+                (1 <= a <= 41 && 1 <= b <= 41) || continue
+                acc += noise[a, b] * kernel[ii, jj]
+            end
+            smooth[i, j] = acc
+        end
+        exact_noise = local_spatial_range(smooth, rlon, rlat;
+                                          radii = (2, 4, 8, 12), n_bins = 10)
+        tiled_noise = local_spatial_range(smooth, rlon, rlat;
+                                          radii = (2, 4, 8, 12), n_bins = 10,
+                                          method = :tile_fft, tile_size = 21)
+        exact_median = median(filter(isfinite, exact_noise.range_km))
+        tiled_median = median(filter(isfinite, tiled_noise.range_km))
+        @test isfinite(exact_median) && isfinite(tiled_median)
+        @test abs(tiled_median - exact_median) / exact_median < 0.3
+
+        constant_tiled = local_spatial_range(
+            fill(-100.0, 11, 11), collect(1.0:11.0), collect(1.0:11.0);
+            radii = (2, 4), method = :tile_fft)
+        @test all(isnan, constant_tiled.range_km)
+        @test_throws ArgumentError local_spatial_range(
+            wave, rlon, rlat; method = :nope)
+        @test_throws ArgumentError local_spatial_range(
+            wave, rlon, rlat; method = :tile_fft, tile_size = 2)
+
+        # Ranges beyond 100 km: an isotropic radial field on a ~2 km grid. The
+        # exact estimator's lag set grows as R^2, so this scale is the
+        # tile-FFT estimator's purpose.
+        long_lon = collect(range(0.0, 20.0, length = 1001))
+        long_lat = collect(range(0.0, 8.0, length = 401))
+        long_wave = [-500.0 + 200.0 * cos(2π * hypot(
+                          (λ - 10.0) * 111.32 * cosd(4.0),
+                          (φ - 4.0) * 110.57) / 800.0)
+                     for λ in long_lon, φ in long_lat]
+        long_tiled = local_spatial_range(
+            long_wave, long_lon, long_lat;
+            radii = (32, 64, 128, 192, 256), n_bins = 16,
+            method = :tile_fft, tile_size = 401)
+        long_median = median(filter(isfinite, long_tiled.range_km))
+        @test isfinite(long_median)
+        @test long_median > 100.0
+        @test long_median < 400.0
     end
 
     @testset "Lakehouse location" begin
@@ -344,6 +501,10 @@ end
         @test all(isfinite, e)
         @test haskey(product.data.attrs, "quality_control")
         @test haskey(product.data.attrs, "source_contributions")
+        @test haskey(product.data.variables, "slope")
+        @test haskey(product.data.variables, "roughness")
+        @test product.data.attrs["terrain_variables"] ==
+              "depth,slope,curvature,roughness,relief"
 
         # Explicitly requesting a source with no archive must fail, not fall back.
         bad = assimilation_config(

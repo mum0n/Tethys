@@ -188,6 +188,72 @@ standardized, stored, and returned. Coastline resolution accepts an explicit
 TethysFlow and TethysDrift use these entry points, so their run-local
 artefacts are caches rather than sources of truth.
 
+## Terrain derivatives
+
+`terrain_derivatives(ds; variables, window)` derives and labels physical
+fields from a product's elevation:
+
+| variable | units | definition |
+| :--- | :--- | :--- |
+| `:depth` | m | `max(0, -elevation)` |
+| `:slope` | degrees | gradient magnitude with latitude-corrected metric spacing |
+| `:curvature` | 1/m | Laplacian of elevation |
+| `:roughness` | m | moving-window standard deviation of depth |
+| `:relief` | m | moving-window depth range |
+| `:range_km` | km | spatial range where the depth autocovariance asymptotes |
+| `:local_variance` | m² | window variance normalizing the range estimate |
+| `:local_sd` | m | square root of the local variance |
+| `:matern_nu` | -- | fitted Matérn smoothness |
+
+The local range grows the window over increasing radii, bins the semivariogram
+by distance, normalizes by the window variance, and accepts the range once it
+stabilizes and the sill is reached. It is the expensive field, so it is
+computed on request (`variables = [:range_km]`) rather than by default.
+Assimilated products carry the standard fields; `ensure_terrain!` adds fields
+to a stored product, and `request_terrain(repo, region; variables)` returns
+precomputed fields or computes missing ones on the requested subset.
+
+`local_spatial_range` has two estimators: `method = :box` is the exact
+sliding-window convolution via summed-area tables, and `method = :tile_fft`
+computes each tile's full autocorrelation with one 2D FFT pair,
+$\mathcal{F}^{-1}(|\mathcal{F}(z)|^2)$, and spreads the tile estimate from its
+centre. The test suite validates the tile estimator against the exact one.
+For ranges beyond about 100 km -- several hundred 15-arc-second cells -- the
+exact lag set becomes impractical, and `:tile_fft` with a tile at least
+`2R + 1` cells wide is the intended route.
+
+Access from another project:
+
+```julia
+using TethysBathy
+
+repo = BathyRepository()
+
+# Region request: reads precomputed fields, computes missing ones on the subset.
+terrain = request_terrain(repo, (-64.0, -62.0, 43.0, 45.0);
+                          variables = [:depth, :slope, :curvature, :range_km],
+                          range_options = (method = :tile_fft, tile_size = 401))
+terrain.lon, terrain.lat
+terrain.fields[:slope]          # (nlon, nlat)
+terrain.fields[:range_km]       # km, NaN where no asymptote
+terrain.fields[:local_variance] # m^2, stored with the range
+
+# Persist the fields a project uses repeatedly into the stored product.
+ensure_terrain!(repo, :nwa_15arcsec; variables = [:slope, :curvature])
+
+# Or inspect a product directly.
+product = load_product(repo, :nwa_15arcsec)
+haskey(product.data.variables, "slope") && product.data.variables["slope"].data
+
+# Low level, without the repository.
+local_spatial_range(depth_matrix, lon, lat; method = :tile_fft)
+terrain_derivatives(elevation_matrix, lon, lat; variables = [:range_km])
+```
+
+Downstream packages wrap the same calls: TethysHabitat's
+`terrain_covariates(ds; names, range_options)` turns them into habitat
+predictors.
+
 ## Coastline
 
 Rings are the shared Tethys representation. TethysBathy converts them to and

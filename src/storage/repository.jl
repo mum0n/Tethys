@@ -241,6 +241,26 @@ function _replace_meta(meta::BathyProductMeta; kwargs...)
 end
 
 """
+    _materialize_dataset(ds::TethysDataset) -> TethysDataset
+
+Read every variable and coordinate into memory. Used before a store is
+replaced: a payload loaded lazily from the destination would otherwise be
+read after its chunks were deleted.
+"""
+function _materialize_dataset(ds::TethysDataset)
+    variables = Dict{String, TethysArray}()
+    for (name, var) in ds.variables
+        variables[name] = TethysArray(Array(var.data), var.dims, var.crs, var.attrs)
+    end
+    coordinates = Dict{Symbol, TethysArray}()
+    for (name, var) in ds.coords
+        coordinates[name] = TethysArray(Array(var.data), var.dims, var.crs, var.attrs)
+    end
+    return TethysDataset(variables, coordinates, ds.dims, ds.crs, ds.attrs,
+                         nothing, ds.source)
+end
+
+"""
     store_product!(repo, product; overwrite = false, priority = 0) -> BathyProduct
 
 Persist a product's payload and register it in the repository catalog.
@@ -267,12 +287,15 @@ function store_product!(
         meta.location
     mkpath(dirname(path))
 
-    if ispath(path) && !overwrite
-        throw(ArgumentError(
+    if ispath(path)
+        overwrite || throw(ArgumentError(
             "Product $(meta.key) already exists at $(path). Pass overwrite = true " *
             "to replace it, or use a different key."))
+        # A payload loaded from this store is lazy: materialize it before the
+        # chunks it points at are deleted.
+        product = BathyProduct(product.meta, _materialize_dataset(product.data))
+        rm(path; force = true, recursive = true)
     end
-    ispath(path) && rm(path; force = true, recursive = true)
 
     backend = meta.kind === :coastline ? :geoparquet : :zarr
     save_dataset(path, product.data; backend = backend, overwrite = true)

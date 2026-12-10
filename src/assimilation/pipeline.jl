@@ -179,12 +179,16 @@ function assimilate_bathymetry(
     )
     data = elevation_dataset(elevation, lon, lat;
                              varname = config.varname, attrs = attrs)
+    if !isempty(config.terrain_variables)
+        add_terrain!(data; variables = config.terrain_variables,
+                     window = config.terrain_window)
+    end
     meta = BathyProductMeta(
         key = config.key,
         source = :assimilated,
         kind = :gridded,
         tier = resolve_tier(config.tier),
-        variables = [config.varname],
+        variables = dataset_variables(data),
         region = region,
         resolution_deg = config.resolution_deg,
         vertical_datum = "harmonized",
