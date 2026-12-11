@@ -81,12 +81,10 @@ Tethys
 │   ├── Unified Dataset # load, save, slice, sample, regrid, join, aggregate, index
 │   ├── TethysStorage   # Hierarchical group and variable lakehouse engine
 │   └── RunState        # Deterministic cache invalidation
-├── Sources
-│   ├── Manifest        # Provenance registry, SHA-256 verification
-│   ├── Fetchers        # ETOPO, CHS, GLORYS, WOA23, Open-Meteo, TPXO9, Natural Earth
-│   ├── RegionalCube    # 4D spatiotemporal oceanographic assimilation
-│   ├── Catalog         # TethysDataCatalog, DatasetEntry, search, serialization
-│   └── Lakehouse       # Medallion directory layout (bronze, silver, gold)
+├── API
+│   ├── Unified Dataset # load, save, slice, sample, regrid, join, aggregate, index
+│   ├── TethysStorage   # Hierarchical group and variable lakehouse engine
+│   └── RunState        # Deterministic cache invalidation
 └── Partitioning
     ├── SpatialUnits    # Hexagonal, CVT, KVT, QVT, BVT, AVT, HVT, lattice
     ├── Tessellation    # Voronoi diagrams, Delaunay triangulation, relaxation
@@ -96,6 +94,10 @@ Tethys
     ├── CrossValidation # Spatial block folds
     └── Resharding      # Linear cross-mesh transfer operators
 ```
+
+The environmental acquisition, provenance, catalog, lakehouse, and regional-cube
+subsystem now lives in TethysClimateData.jl, which depends on this package and
+serves every Tethys* project as the single data-provisioning entry point.
 
 The visualization layer of the ecosystem, TethysPlots.jl [@Choi2026TethysPlots], is a separate package that consumes the containers and geometry defined here. 
 

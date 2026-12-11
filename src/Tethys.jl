@@ -6,8 +6,9 @@ Consolidated geospatial foundation layer unifying:
 - Standardized configuration management and command-line execution dispatch
 - Geodetic projections, transformations, and vector rotations via `CoordRefSystems.jl`
 - Cloud-native storage drivers (Zarr, NetCDF/NCZarr, GeoParquet) and lakehouse registries
-- Data acquisition drivers (ETOPO, GEBCO, NOAA ERDDAP, WOA23, TPXO9, Copernicus, Open-Meteo)
 - Spatial and spatiotemporal domain decomposition, tessellations, and graph topologies
+
+Environmental data acquisition and assimilation live in `TethysClimateData.jl`.
 
 # Design Principles
 - **Streamlined Architecture**: Cohesive single-package deployment removing inter-package
@@ -122,36 +123,6 @@ include("api/nested.jl")
 include("api/run_state.jl")
 
 # ==============================================================================
-# Acquisition Drivers, Provenance, and Catalogues
-# ==============================================================================
-
-# include("sources/Access/Axis.jl") -- consolidated into core/coordinates.jl
-include("sources/Fetch/Download.jl")
-include("sources/storage.jl")
-include("sources/coastline.jl")
-include("sources/bathymetry.jl")
-include("sources/biodata.jl")
-include("sources/bundled_coastline.jl")
-include("sources/winds.jl")
-include("sources/woa23.jl")
-include("sources/boundary.jl")
-include("sources/regrid_utils.jl")
-include("sources/Fetch/tides.jl")
-include("sources/Fetch/copernicus.jl")
-@reexport using .Copernicus
-
-include("sources/manifest.jl")
-@reexport using .Manifest
-
-include("sources/regional_cube.jl")
-
-include("sources/catalog.jl")
-@reexport using .CatalogModule
-
-include("sources/lakehouse.jl")
-@reexport using .LakehouseModule
-
-# ==============================================================================
 # Spatial and Spatiotemporal Partitioning
 # ==============================================================================
 
@@ -173,71 +144,7 @@ end
 function __init__()
     _register_default_backends()
 
-    # Register acquisition driver plugins for load_dataset
-    register_source_provider!(:erddap, (uri; cache_dir = nothing, bounds = nothing, kwargs...) -> begin
-        lon_range = bounds !== nothing ? bounds[1] : (-71.0, -53.0)
-        lat_range = bounds !== nothing ? bounds[2] : (40.0, 48.5)
-        out_path = cache_dir !== nothing ?
-            joinpath(cache_dir, "bathymetry.zarr") :
-            joinpath("inputs", "bathymetry.zarr")
-        fetch_erddap_bathymetry(;
-            lon_range = lon_range,
-            lat_range = lat_range,
-            output_path = out_path,
-            kwargs...
-        )
-    end)
-
-    register_source_provider!(:copernicus, (uri; cache_dir = nothing, bounds = nothing, kwargs...) -> begin
-        fetch_copernicus_physics_subset(; kwargs...)
-    end)
-
-    register_source_provider!(:open_meteo, (uri; cache_dir = nothing, bounds = nothing, kwargs...) -> begin
-        lon_range = bounds !== nothing ? bounds[1] : (-71.0, -53.0)
-        lat_range = bounds !== nothing ? bounds[2] : (40.0, 48.5)
-        out_path = cache_dir !== nothing ?
-            joinpath(cache_dir, "surface_winds.zarr") :
-            joinpath("inputs", "surface_winds.zarr")
-        fetch_open_meteo_winds(;
-            lon_range = lon_range,
-            lat_range = lat_range,
-            output_path = out_path,
-            kwargs...
-        )
-    end)
-
-    register_source_provider!(:woa23, (uri; cache_dir = nothing, bounds = nothing, kwargs...) -> begin
-        lon_range = bounds !== nothing ? bounds[1] : (-71.0, -53.0)
-        lat_range = bounds !== nothing ? bounds[2] : (40.0, 48.5)
-        out_dir = cache_dir !== nothing ? cache_dir : store_path("woa23")
-        fetch_woa23(;
-            lon_range = lon_range,
-            lat_range = lat_range,
-            output_dir = out_dir,
-            kwargs...
-        )
-    end)
-
-    register_source_provider!(:tides, (uri; cache_dir = nothing, bounds = nothing, kwargs...) -> begin
-        out_dir = cache_dir !== nothing ? cache_dir : "inputs"
-        fetch_input(:tides, out_dir; kwargs...)
-    end)
-
-    register_source_provider!(:natural_earth, (uri; cache_dir = nothing, bounds = nothing, kwargs...) -> begin
-        lon_range = bounds !== nothing ? bounds[1] : (-71.0, -53.0)
-        lat_range = bounds !== nothing ? bounds[2] : (40.0, 48.5)
-        out_path = cache_dir !== nothing ?
-            joinpath(cache_dir, "coastline.parquet") :
-            joinpath("inputs", "coastline.parquet")
-        fetch_natural_earth_coastline(;
-            lon_range = lon_range,
-            lat_range = lat_range,
-            output_path = out_path,
-            kwargs...
-        )
-    end)
 end
-
 # Re-export public API symbols
 export
     # Core types
@@ -288,24 +195,8 @@ export
     TethysStorage, open_tethys_storage, close_tethys_storage, create_storage_group, has_storage_group,
     write_storage_variable!, read_storage_variable, list_storage_variables, list_storage_groups,
     lakehouse_dir, project_lakehouse_path,
-    storage_config, store_root, store_path, storage_file_path,
 
-    # Catalogs & provenance
-    TethysDataCatalog, DatasetEntry, load_catalog!, save_catalog, register_dataset!,
-    publish_dataset!, fetch_catalog_dataset, dataset_location, unregister_dataset!, update_dataset!, find_datasets, get_dataset,
-    DATA_SOURCES, DataSource, data_source, describe_data_sources, fetch_input,
-    data_provenance, available_data, data_summary, buildable_sources,
 
-    # Oceanographic and atmospheric data products
-    load_bathymetry, save_bathymetry,
-    bathymetry, bathymetry_dataset, bathymetry_field, bathymetry_arrays, load_bathymetry_grid, BATHYMETRY_SOURCES,
-    preferred_bathymetry_source,
-    SCOTIAN_SHELF_COASTLINE, load_coastline, load_wind_stress, build_bulk_surface_flux,
-    wind_speed_to_kinematic_stress, wind_speed_from_stress,
-    load_woa23_interpolators, fetch_woa23,
-    fetch_boundary_hydrography, build_boundary_tracer_interpolators, build_boundary_velocity_interpolators,
-    extract_grid_coordinates,
-    RegionalCubeConfig, load_cube_config, standard_ocean_depths, assimilate_regional_cube,
 
     # Spatial partitioning and graph topology
     STANDARD_SPATIAL_COORDINATE_PAIRS, STANDARD_TEMPORAL_CANDIDATES,

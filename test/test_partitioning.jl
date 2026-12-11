@@ -57,8 +57,6 @@
             @test itp(1.0, 1.0) ≈ -80.0 atol = 1e-12
             @test is_point_on_land(1.0, 1.0; coastline = [(lons = poly_x, lats = poly_y)])
             @test !is_point_on_land(3.0, 1.0; coastline = [(lons = poly_x, lats = poly_y)])
-            @test data_source(:bathymetry).key == :bathymetry
-            @test !isempty(available_data())
 
             mktempdir() do tmp
                 # GeoParquetBackend point round-trip via save_dataset / load_dataset
@@ -77,26 +75,6 @@
                 gp_back = load_dataset(gp_path; backend = :geoparquet)
                 @test gp_back["temp"].data == [4.5, 5.2]
 
-                # load_bathymetry_grid on local Zarr bathymetry dataset
-                bathy_zarr = joinpath(tmp, "bathy.zarr")
-                d_blon = Dimension(name = :lon, size = 3, coords = [-65.0, -64.0, -63.0])
-                d_blat = Dimension(name = :lat, size = 3, coords = [42.0, 43.0, 44.0])
-                bathy_ds = TethysDataset(;
-                    variables = Dict("elevation" => TethysArray(bathy_mat; dims = [d_blon, d_blat])),
-                    coords = Dict(
-                        :lon => TethysArray([-65.0, -64.0, -63.0]; dims = [d_blon]),
-                        :lat => TethysArray([42.0, 43.0, 44.0]; dims = [d_blat])
-                    ),
-                    dims = Dict(:lon => d_blon, :lat => d_blat),
-                    crs = CoordinateSystem(crs = "EPSG:4326")
-                )
-                save_dataset(bathy_zarr, bathy_ds; backend = :zarr, overwrite = true)
-                bathy_grid = load_bathymetry_grid(;
-                    lon_range = (-65.0, -63.0),
-                    lat_range = (42.0, 44.0),
-                    source = bathy_zarr
-                )
-                @test size(bathy_grid.elevation) == (3, 3)
 
                 # TethysStorage with :arrow backend
                 as_path = joinpath(tmp, "arrow_store")
@@ -333,6 +311,28 @@
                 )
                 @test st_res.S == 4 && st_res.T == 4
             end
+        end
+
+        @testset "Resharding and posterior summaries" begin
+            P = [1.0 0.0; 0.0 1.0; 0.5 0.5]
+            v = [10.0, 20.0]
+            @test reshard_spatial_field(P, v) ≈ [10.0, 20.0, 15.0]
+            mat = [10.0 11.0; 20.0 21.0]
+            @test reshard_spatial_field(P, mat) ≈
+                  [10.0 11.0; 20.0 21.0; 15.0 16.0]
+            cube = reshape(collect(1.0:8.0), 2, 2, 2)
+            @test size(reshard_spatial_field(P, cube)) == (3, 2, 2)
+            @test reshard_spatial_field(P, (v, v))[1] ≈ [10.0, 20.0, 15.0]
+
+            samples = rand(4, 100)
+            summary = summarize_sample_matrix(samples; alpha = 0.05)
+            @test summary.mean ≈ vec(mean(samples, dims = 2))
+            @test summary.std ≈ vec(std(samples, dims = 2))
+            @test summary.lower ≈ [quantile(samples[i, :], 0.025) for i in 1:4]
+            resharded = reshard_spatial_field(Matrix{Float64}(I, 4, 4), summary)
+            @test resharded.mean ≈ summary.mean
+            @test resharded.samples !== nothing
+            @test_throws ErrorException reshard_spatial_field(P, rand(2, 2, 2, 2))
         end
     end
 

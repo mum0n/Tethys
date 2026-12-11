@@ -66,29 +66,6 @@
                 @test isfile(joinpath(parquet_path, "annual_production.parquet"))
                 close_tethys_storage(parquet)
 
-                # TethysDataCatalog TOML serialization round-trip
-                cat_file = joinpath(tmp, "catalog.toml")
-                cat = TethysDataCatalog(cat_file)
-                entry = DatasetEntry(
-                    key = :synthetic_elevation,
-                    name = "Synthetic Elevation",
-                    format = :zarr,
-                    location = zarr_path,
-                    variables = ["var1"],
-                    tier = :raw,
-                    producer = "TethysTests"
-                )
-                pub_uuid = publish_dataset!(cat, entry; save_now = true)
-                @test isfile(cat_file)
-
-                loaded_cat = TethysDataCatalog(cat_file)
-                @test haskey(loaded_cat.key_index, :synthetic_elevation)
-                fetched = fetch_catalog_dataset(loaded_cat, :synthetic_elevation)
-                @test fetched.uuid == pub_uuid
-                @test fetched.name == "Synthetic Elevation"
-                @test fetched.producer == "TethysTests"
-                @test fetched.access_count == 1
-                @test dataset_location(fetched) == normpath(fetched.location)
 
                 # ArrowBackend TethysDataset round-trip
                 arrow_ds_path = joinpath(tmp, "points.arrow")

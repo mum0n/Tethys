@@ -31,6 +31,7 @@ include("spatial_units.jl")
 include("spatial_graphs.jl")
 include("temporal.jl")
 include("hexmesh.jl")
+include("resharding.jl")
 
 export
     STANDARD_SPATIAL_COORDINATE_PAIRS,
@@ -51,6 +52,8 @@ export
     spatial_radius_graph,
     scaling_factor_bym2,
     compute_network_transfer_matrix,
+    summarize_sample_matrix,
+    reshard_spatial_field,
     poly_xy,
     centroids_xy,
     extract_polygons,
