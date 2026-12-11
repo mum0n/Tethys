@@ -2,7 +2,7 @@
 
 julia_version = "1.13.4"
 manifest_format = "2.1"
-project_hash = "ab29058591d440ec73322ce102e424ad690e7099"
+project_hash = "1118a76541201334c33242762d3460a2cdf66eee"
 
 [[deps.AbstractFFTs]]
 deps = ["LinearAlgebra"]
@@ -1921,13 +1921,19 @@ version = "0.1.0"
     Shapefile = "8e980c4a-a4fe-5da2-b3a7-4b4b0353a2f4"
 
 [[deps.TethysBathy]]
-deps = ["DataFrames", "Dates", "FFTW", "GeoInterface", "Interpolations", "JSON", "LinearAlgebra", "Random", "SHA", "SpecialFunctions", "Statistics", "TOML", "Tethys", "TethysPlots"]
+deps = ["DataFrames", "Dates", "FFTW", "GeoInterface", "Interpolations", "JSON", "LinearAlgebra", "Random", "SHA", "SpecialFunctions", "Statistics", "TOML", "Tethys", "TethysClimateData", "TethysPlots"]
 path = "."
 uuid = "2efb55ec-9b79-4990-8a0a-a9567198e9e8"
 version = "0.1.0"
 
+[[deps.TethysClimateData]]
+deps = ["Base64", "CodecZlib", "DataFrames", "Dates", "Downloads", "GeoInterface", "GeoParquet", "HTTP", "Interpolations", "JSON", "LinearAlgebra", "NCDatasets", "Random", "Reexport", "SHA", "Statistics", "TOML", "Tethys", "UUIDs", "ZipFile"]
+path = "../TethysClimateData"
+uuid = "a993483b-f8d7-4576-8f61-6c9fba4c3b74"
+version = "0.1.0"
+
 [[deps.TethysPlots]]
-deps = ["ColorSchemes", "CoordRefSystems", "DataFrames", "Dates", "Graphs", "LinearAlgebra", "Plots", "Printf", "SparseArrays", "Statistics", "StatsBase", "Tethys", "Unitful"]
+deps = ["ColorSchemes", "CoordRefSystems", "DataFrames", "Dates", "Graphs", "LinearAlgebra", "Plots", "Printf", "SparseArrays", "Statistics", "StatsBase", "Tethys", "TethysClimateData", "Unitful"]
 path = "../TethysPlots"
 uuid = "0e2c882d-e859-4e84-bf15-b0abe2d12c71"
 version = "0.1.0"

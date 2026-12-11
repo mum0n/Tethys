@@ -114,13 +114,13 @@ const GLOBAL_RELIEF_SOURCES = (:etopo, :gebco)
 
 The regional high-resolution source whose declared coverage contains
 `region`, or `nothing` when only global relief is available. Coverage is read
-from `Tethys.BATHYMETRY_COVERAGE`, the same table
-`Tethys.preferred_bathymetry_source` uses, so the two cannot disagree.
+from `TethysClimateData.BATHYMETRY_COVERAGE`, the same table
+`TethysClimateData.preferred_bathymetry_source` uses, so the two cannot disagree.
 """
 function high_resolution_coverage(region::BathyRegion)
     region = normalize_region(region)
-    for key in sort!(collect(keys(Tethys.BATHYMETRY_COVERAGE)); by = string)
-        cov = Tethys.BATHYMETRY_COVERAGE[key]
+    for key in sort!(collect(keys(TethysClimateData.BATHYMETRY_COVERAGE)); by = string)
+        cov = TethysClimateData.BATHYMETRY_COVERAGE[key]
         inside = region[1] >= cov.lon_range[1] && region[2] <= cov.lon_range[2] &&
                  region[3] >= cov.lat_range[1] && region[4] <= cov.lat_range[2]
         inside && return key
@@ -137,7 +137,7 @@ coverage (global relief models) are treated as covering everywhere.
 function source_covers(source, region::BathyRegion)
     key = _source_key(source)
     coverage_key = get(COVERAGE_ALIASES, key, key)
-    haskey(Tethys.BATHYMETRY_COVERAGE, coverage_key) || return true
+    haskey(TethysClimateData.BATHYMETRY_COVERAGE, coverage_key) || return true
     return high_resolution_coverage(region) == coverage_key
 end
 
@@ -147,7 +147,7 @@ end
 Whether a source is a regional survey with declared finite coverage.
 """
 is_high_resolution_source(source) =
-    haskey(Tethys.BATHYMETRY_COVERAGE, get(COVERAGE_ALIASES, _source_key(source),
+    haskey(TethysClimateData.BATHYMETRY_COVERAGE, get(COVERAGE_ALIASES, _source_key(source),
                                            _source_key(source)))
 
 """
@@ -203,7 +203,7 @@ Bathymetry for a region, repository first.
 When the repository already holds a gridded product covering `region` -- and,
 if `resolution_deg` is given, at least as fine as requested -- the best such
 product is loaded and sliced to the region. Otherwise the source is resolved
-with `Tethys.preferred_bathymetry_source`, ingested and standardized into the
+with `TethysClimateData.preferred_bathymetry_source`, ingested and standardized into the
 repository, and the fresh product is sliced and returned. `source` may name a
 provider (`:etopo`, `"scotian_shelf"`, ...) or be `nothing` for coverage-based
 selection; `paths` maps local-archive sources to files.
@@ -213,7 +213,7 @@ ETOPO 2022 global relief is being used. If a regional source is requested
 outside its soundings, or fails to acquire, the fallback to ETOPO is announced
 with a warning rather than performed silently. The returned dataset keeps
 `:lon`/`:lat` coordinates and the product's `elevation` variable, so callers
-can read it with `Tethys.bathymetry_arrays`.
+can read it with `TethysClimateData.bathymetry_arrays`.
 """
 function resolve_bathymetry(
     ;
@@ -310,7 +310,7 @@ end
 
 `resolve_bathymetry` in the array form Tethys consumers use:
 `(elevation, lon, lat, source, dataset)`, with `(lon, lat)` ordering
-guaranteed by `Tethys.bathymetry_arrays`.
+guaranteed by `TethysClimateData.bathymetry_arrays`.
 """
 function resolve_bathymetry_field(; region::BathyRegion, source = nothing,
                                   repo::BathyRepository = BathyRepository(),
@@ -357,7 +357,7 @@ coastline is assimilated from `sources` -- which requires `region` -- stored,
 and returned.
 
 `fallback` decides what happens when acquisition fails: `nothing` rethrows,
-`:bundled` returns `Tethys.SCOTIAN_SHELF_COASTLINE`, and a ring collection is
+`:bundled` returns `TethysClimateData.SCOTIAN_SHELF_COASTLINE`, and a ring collection is
 returned as is. A fallback is an explicit caller decision, never an implicit
 substitution.
 """

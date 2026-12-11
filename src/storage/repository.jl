@@ -223,7 +223,15 @@ Fill a degenerate region from the payload's own coordinates.
 function _ensure_product_region(meta::BathyProductMeta, data)
     all(iszero, meta.region) || return meta
     region = if data isa TethysDataset
-        is_coastline_dataset(data) ? coastline_region(data) : region_from_dataset(data)
+        if is_coastline_dataset(data)
+            coastline_region(data)
+        elseif haskey(data.dims, :lon) || haskey(data.dims, :lat)
+            region_from_dataset(data)
+        else
+            # Non-geographic products (for example an HSI series over areal
+            # units) have no lon/lat window to derive.
+            meta.region
+        end
     else
         coastline_region(data)
     end

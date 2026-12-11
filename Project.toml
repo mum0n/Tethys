@@ -17,10 +17,12 @@ SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Tethys = "013929ef-fbce-4b30-8473-b78df773f4d1"
+TethysClimateData = "a993483b-f8d7-4576-8f61-6c9fba4c3b74"
 TethysPlots = "0e2c882d-e859-4e84-bf15-b0abe2d12c71"
 
 [sources]
 Tethys = {path = "../Tethys"}
+TethysClimateData = {path = "../TethysClimateData"}
 TethysPlots = {path = "../TethysPlots"}
 
 [compat]
@@ -37,6 +39,7 @@ SpecialFunctions = "2"
 Statistics = "1"
 TOML = "1"
 Tethys = "0.1"
+TethysClimateData = "0.1"
 TethysPlots = "0.1"
 julia = "1.10"
 

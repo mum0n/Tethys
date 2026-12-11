@@ -39,6 +39,7 @@ using FFTW
 using TOML
 
 using Tethys
+using TethysClimateData
 using TethysPlots
 
 # ==============================================================================

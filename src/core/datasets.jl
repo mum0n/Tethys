@@ -64,7 +64,7 @@ end
     dataset_elevation(ds; varname = "elevation") -> (elevation, lon, lat)
 
 Read a bathymetry dataset as an `(lon, lat)`-ordered `Float64` matrix with its
-coordinate vectors. Dispatch goes through `Tethys.bathymetry_arrays`, so the
+coordinate vectors. Dispatch goes through `TethysClimateData.bathymetry_arrays`, so the
 accepted elevation spellings and orientation checks are the same as in the
 rest of the ecosystem.
 """
