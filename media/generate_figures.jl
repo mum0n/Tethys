@@ -14,6 +14,7 @@ ENV["GKSwstype"] = "100"  # Headless GR backend
 
 using Tethys
 using TethysPlots
+using TethysClimateData
 using Plots
 using DataFrames
 using Graphs
