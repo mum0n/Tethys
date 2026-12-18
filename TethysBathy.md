@@ -94,38 +94,38 @@ The package is a Julia module organized by responsibility:
 
 ```
 TethysBathy/
-├── Project.toml
-├── default_storage.toml        # store_root and checksum policy
-├── src/
-│   ├── TethysBathy.jl         # module, includes, exports
-│   ├── core/
-│   │   ├── types.jl          # BathySource, BathyProduct, AssimilationConfig
-│   │   ├── regions.jl        # geographic window algebra
-│   │   ├── datasets.jl       # canonical elevation/coastline containers
-│   │   └── config.jl         # validation and TOML persistence
-│   ├── derived/
-│   │   └── terrain.jl        # depth, slope, curvature, variability, range
-│   ├── storage/
-│   │   ├── lakehouse.jl      # store root resolution
-│   │   ├── repository.jl     # catalog-backed product store
-│   │   └── migration.jl      # legacy discovery, deduplication
-│   ├── sources/
-│   │   ├── manifest.jl       # source registry
-│   │   └── drivers.jl        # acquisition and ingestion
-│   ├── coastline/
-│   │   ├── coastline.jl      # ring <-> dataset conversion
-│   │   └── operations.jl     # mask, distance, simplify, dedup
-│   ├── assimilation/
-│   │   ├── harmonize.jl      # standardization, regridding, datum offsets
-│   │   ├── merge.jl          # overlap resolution with provenance
-│   │   ├── quality.jl        # despike, depth bounds, gap filling
-│   │   └── pipeline.jl       # end-to-end runs
-│   └── resolve.jl            # consumer entry points (repo first)
-├── scripts/
-│   ├── README.md             # script usage
-│   └── seed_nwa.jl           # populate the repository from a sounding archive
-├── test/runtests.jl
-└── TethysBathy.md
+|-- Project.toml
+|-- default_storage.toml        # store_root and checksum policy
+|-- src/
+|   |-- TethysBathy.jl         # module, includes, exports
+|   |-- core/
+|   |   |-- types.jl          # BathySource, BathyProduct, AssimilationConfig
+|   |   |-- regions.jl        # geographic window algebra
+|   |   |-- datasets.jl       # canonical elevation/coastline containers
+|   |   `-- config.jl         # validation and TOML persistence
+|   |-- derived/
+|   |   `-- terrain.jl        # depth, slope, curvature, variability, range
+|   |-- storage/
+|   |   |-- lakehouse.jl      # store root resolution
+|   |   |-- repository.jl     # catalog-backed product store
+|   |   `-- migration.jl      # legacy discovery, deduplication
+|   |-- sources/
+|   |   |-- manifest.jl       # source registry
+|   |   `-- drivers.jl        # acquisition and ingestion
+|   |-- coastline/
+|   |   |-- coastline.jl      # ring <-> dataset conversion
+|   |   `-- operations.jl     # mask, distance, simplify, dedup
+|   |-- assimilation/
+|   |   |-- harmonize.jl      # standardization, regridding, datum offsets
+|   |   |-- merge.jl          # overlap resolution with provenance
+|   |   |-- quality.jl        # despike, depth bounds, gap filling
+|   |   `-- pipeline.jl       # end-to-end runs
+|   `-- resolve.jl            # consumer entry points (repo first)
+|-- scripts/
+|   |-- README.md             # script usage
+|   `-- seed_nwa.jl           # populate the repository from a sounding archive
+|-- test/runtests.jl
+`-- TethysBathy.md
 ```
 
 The dependency direction is `TethysBathy -> TethysPlots -> Tethys`. TethysBathy
