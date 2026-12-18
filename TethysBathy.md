@@ -133,7 +133,7 @@ never re-implements a Tethys primitive: containment is
 `Tethys.point_in_polygon`, masking is `Tethys.is_marine_water` and
 `Tethys.extract_marine_cells`, regridding is `Tethys.regrid_dataset_regular`,
 smoothing is `Tethys.smooth_bathymetry`, storage is `Tethys.save_dataset` and
-`Tethys.read_data`, and provenance is `Tethys.TethysDataCatalog`.
+`Tethys.read_data`, and provenance is `TethysClimateData.TethysDataCatalog`.
 
 # Data model and conventions
 
@@ -228,7 +228,7 @@ The spellings are normalized by `resolve_tier`, so `:bronze`, `:silver`,
 
 The digest is computed over the file, or over the sorted constituent files of
 a Zarr group with a schema header, by
-`Tethys.compute_lakehouse_checksum`. `load_product` recomputes it before the
+`TethysClimateData.compute_lakehouse_checksum`. `load_product` recomputes it before the
 payload is trusted:
 
 $$
@@ -268,7 +268,7 @@ resolved by header name or position) and binned onto the region grid by
 ## Coverage and native resolution
 
 Regional surveys have finite coverage, declared once in
-`Tethys.BATHYMETRY_COVERAGE` and reused by `high_resolution_coverage` and
+`TethysClimateData.BATHYMETRY_COVERAGE` and reused by `high_resolution_coverage` and
 `source_covers`. The CHS soundings are kept at their native 15-arc-second
 spacing, $1/240^\circ$. A request inside the NW Atlantic box resolves to the
 soundings; a request outside it resolves to ETOPO 2022 global relief with an
@@ -294,7 +294,7 @@ store.
 
 Providers disagree about variable names (`elevation`, `altitude`, `z`,
 `topo`, `depth`) and axis order. `standardize_product!` reads the field
-through `Tethys.bathymetry_arrays`, which resolves the accepted spellings and
+through `TethysClimateData.bathymetry_arrays`, which resolves the accepted spellings and
 orientation from declared dimensions rather than array shape, and re-writes it
 as a single `elevation` variable on `:lon`/`:lat` axes in a `EPSG:4326`
 coordinate system. Coastline sources are rewritten as ring tables. The output
@@ -460,7 +460,7 @@ Sister projects do not choose products themselves. `resolve_bathymetry`
 when a stored gridded product covers the region -- and, when
 `resolution_deg` is given, is at least as fine as requested -- slicing the
 product to the window. Otherwise it resolves the source with
-`Tethys.preferred_bathymetry_source`, ingests and standardizes it, and
+`TethysClimateData.preferred_bathymetry_source`, ingests and standardizes it, and
 returns the fresh product. `resolve_coastline` does the same for rings, with
 an explicit `fallback` (`:bundled` or a ring vector) permitted only when the
 caller asks for it. TethysFlow and TethysDrift call these functions, so their
