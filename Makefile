@@ -11,7 +11,7 @@
 #   make clean      remove LaTeX and pandoc intermediates
 #
 # Requirements: Julia (for figures), pandoc, and a LaTeX installation
-# providing pdflatex (for the PDF target). Figure generation runs in the
+# providing lualatex (for the PDF target). Figure generation runs in the
 # sibling TethysPlots project environment, which provides Plots.jl and the
 # Tethys visualization layer.
 # =============================================================================
@@ -28,7 +28,7 @@ FIG_SCRIPT = $(FIGDIR)/generate_figures.jl
 FIG_PROJECT ?= ../TethysPlots
 
 PANDOC      ?= pandoc
-PDFENGINE   ?= pdflatex
+PDFENGINE   ?= lualatex
 JULIA       ?= julia
 
 PANDOC_COMMON = --from=markdown+tex_math_dollars+tex_math_single_backslash --citeproc --bibliography=$(BIB)
