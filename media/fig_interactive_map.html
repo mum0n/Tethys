@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interactive Habitat Suitability Map - TethysBayes Interactive Visualization</title>
+  
+  <!-- Modern Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+  <!-- Leaflet CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+        crossorigin=""/>
+        
+  <!-- Chart.js for Interactive Metrics -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+
+  <style>
+    :root {
+      --bg-main: #0f172a;
+      --panel-bg: rgba(30, 41, 59, 0.85);
+      --text-main: #f1f5f9;
+      --text-muted: #94a3b8;
+      --border-main: rgba(255, 255, 255, 0.12);
+      --accent: #38bdf8;
+      --font-main: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --font-mono: 'JetBrains Mono', monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: var(--font-main);
+      background-color: var(--bg-main);
+      color: var(--text-main);
+      line-height: 1.5;
+      padding: 16px;
+      overflow-x: hidden;
+    }
+
+    .TethysBayes-container {
+      max-width: 1440px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .TethysBayes-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 20px;
+      background: var(--panel-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--border-main);
+      border-radius: 12px;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.15);
+    }
+
+    .TethysBayes-title-area h1 {
+      font-size: 1.25rem;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text-main);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .TethysBayes-badge {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 3px 8px;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 9999px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .TethysBayes-subtitle {
+      font-size: 0.84rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .TethysBayes-map-wrapper {
+      position: relative;
+      width: 100%;
+      height: 650px;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--border-main);
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2);
+    }
+
+    #TethysBayes_map_ddccdb9e175e4dfc {
+      width: 100%;
+      height: 100%;
+      background: #0b0f19;
+    }
+
+    /* Planar Grid Background (1:1 length scales for non-geographic coordinates) */
+    .TethysBayes-planar-bg {
+      background-color: #090d16 !important;
+      background-image: 
+        linear-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.05) 1px, transparent 1px),
+        linear-gradient(rgba(255, 255, 255, 0.015) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.015) 1px, transparent 1px) !important;
+      background-size: 50px 50px, 50px 50px, 10px 10px, 10px 10px !important;
+    }
+
+    .TethysBayes-coord-indicator {
+      background: var(--panel-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--border-main);
+      padding: 5px 12px;
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--accent);
+      box-shadow: 0 4px 15px rgba(0,0,0,0.25);
+      font-weight: 500;
+    }
+
+    /* Custom Leaflet Controls & Legends */
+    .leaflet-control-layers {
+      background: var(--panel-bg) !important;
+      color: var(--text-main) !important;
+      border: 1px solid var(--border-main) !important;
+      border-radius: 10px !important;
+      box-shadow: 0 4px 15px rgba(0,0,0,0.2) !important;
+      font-family: var(--font-main) !important;
+      font-size: 0.85rem !important;
+      backdrop-filter: blur(10px);
+    }
+
+    .leaflet-control-layers label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 4px 0;
+      cursor: pointer;
+    }
+
+    .TethysBayes-legend {
+      background: var(--panel-bg);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border-main);
+      padding: 10px 14px;
+      border-radius: 10px;
+      color: var(--text-main);
+      font-size: 0.82rem;
+      box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+      line-height: 1.3;
+      max-width: 260px;
+    }
+
+    .TethysBayes-legend-title {
+      font-weight: 600;
+      margin-bottom: 6px;
+      font-size: 0.85rem;
+      color: var(--text-main);
+    }
+
+    .TethysBayes-colorbar {
+      height: 12px;
+      border-radius: 4px;
+      margin: 6px 0 4px 0;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+
+    .TethysBayes-colorbar-labels {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.75rem;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+    }
+
+    .TethysBayes-popup {
+      font-family: var(--font-main);
+      font-size: 0.84rem;
+      line-height: 1.4;
+      color: #0f172a;
+    }
+
+    .TethysBayes-popup-title {
+      font-weight: 700;
+      font-size: 0.92rem;
+      margin-bottom: 4px;
+      color: #0369a1;
+      border-bottom: 1px solid #e2e8f0;
+      padding-bottom: 2px;
+    }
+
+    .TethysBayes-popup-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 2px 0;
+    }
+
+    .TethysBayes-popup-label {
+      color: #64748b;
+      font-weight: 500;
+    }
+
+    .TethysBayes-popup-val {
+      font-family: var(--font-mono);
+      font-weight: 600;
+      color: #0f172a;
+    }
+
+    .TethysBayes-controls-bar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .TethysBayes-btn {
+      background: var(--panel-bg);
+      color: var(--text-main);
+      border: 1px solid var(--border-main);
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-family: var(--font-main);
+      font-size: 0.82rem;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.2s ease;
+    }
+
+    .TethysBayes-btn:hover {
+      background: rgba(56, 189, 248, 0.2);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .TethysBayes-arrow-icon-container {
+      background: transparent !important;
+      border: none !important;
+    }
+
+    .TethysBayes-arrow-head {
+      transition: transform 0.15s ease-out;
+      filter: drop-shadow(0 1px 2px rgba(0,0,0,0.6));
+    }
+
+    
+  </style>
+</head>
+<body>
+
+  <div class="TethysBayes-container">
+    <header class="TethysBayes-header">
+      <div class="TethysBayes-title-area">
+        <h1>
+          <span>Interactive Habitat Suitability Map</span>
+          <span class="TethysBayes-badge">TethysBayes Interactive</span>
+        </h1>
+        <div class="TethysBayes-subtitle">Bayesian Spatio-Temporal Modeling Engine</div>
+      </div>
+      <div class="TethysBayes-controls-bar">
+        <button class="TethysBayes-btn" onclick="resetMapView()">⟲ Reset View</button>
+      </div>
+    </header>
+
+    <div class="TethysBayes-map-wrapper">
+      <div id="TethysBayes_map_ddccdb9e175e4dfc"></div>
+    </div>
+
+    
+  </div>
+
+  <!-- Leaflet JS -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+          crossorigin=""></script>
+
+  <script>
+    var isGeo = true;
+var map = L.map('TethysBayes_map_ddccdb9e175e4dfc', { attributionControl: false });
+
+if (!isGeo) {
+  var coordControl = L.control({ position: 'bottomleft' });
+  coordControl.onAdd = function() {
+    var div = L.DomUtil.create('div', 'TethysBayes-coord-indicator');
+    div.innerHTML = 'Planar Projection (Equatorial Pacific 1:1)';
+    return div;
+  };
+  coordControl.addTo(map);
+  map.on('mousemove', function(e) {
+    var el = document.querySelector('.TethysBayes-coord-indicator');
+    if (el) {
+      var origX = (e.latlng.lng - (-160.0)) / (1.0) + (0.0);
+      var origY = (e.latlng.lat - (0.0)) / (1.0) + (0.0);
+      el.innerHTML = 'Planar (x: ' + origX.toFixed(2) + ', y: ' + origY.toFixed(2) + ') [1:1]';
+    }
+  });
+}
+
+// Base Tile Layers
+var baseLayers = {};
+var cartoDark = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+  attribution: '&copy; CartoDB &copy; OpenStreetMap',
+  maxZoom: 19
+});
+var cartoLight = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+  attribution: '&copy; CartoDB &copy; OpenStreetMap',
+  maxZoom: 19
+});
+var osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenStreetMap contributors',
+  maxZoom: 19
+});
+var esriOcean = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}', {
+  attribution: '&copy; Esri &copy; GEBCO, NOAA',
+  maxZoom: 13
+});
+
+cartoDark.addTo(map);
+baseLayers["CartoDB Dark"] = cartoDark;
+baseLayers["CartoDB Positron"] = cartoLight;
+baseLayers["OpenStreetMap"] = osm;
+baseLayers["Esri Ocean"] = esriOcean;
+
+var geojsonData = {"type": "FeatureCollection", "features": [{
+  "type": "Feature",
+  "id": 1,
+  "properties": {
+    "unit_id": 1,
+    "value": 4.344215751057156e-29,
+    "value_str": "0.0000",
+    "orig_x": -63.9,
+    "orig_y": 44.1,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-64.0, 44.0], [-63.8, 44.0], [-63.8, 44.2], [-64.0, 44.2], [-64.0, 44.0]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 2,
+  "properties": {
+    "unit_id": 2,
+    "value": 2.3132191007865473e-11,
+    "value_str": "0.0000",
+    "orig_x": -63.7,
+    "orig_y": 44.1,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-63.8, 44.0], [-63.599999999999994, 44.0], [-63.599999999999994, 44.2], [-63.8, 44.2], [-63.8, 44.0]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 3,
+  "properties": {
+    "unit_id": 3,
+    "value": 8.118538349149726e-8,
+    "value_str": "0.0000",
+    "orig_x": -63.5,
+    "orig_y": 44.1,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-63.6, 44.0], [-63.4, 44.0], [-63.4, 44.2], [-63.6, 44.2], [-63.6, 44.0]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 4,
+  "properties": {
+    "unit_id": 4,
+    "value": 1.877995797970484e-18,
+    "value_str": "0.0000",
+    "orig_x": -63.3,
+    "orig_y": 44.1,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-63.4, 44.0], [-63.199999999999996, 44.0], [-63.199999999999996, 44.2], [-63.4, 44.2], [-63.4, 44.0]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 5,
+  "properties": {
+    "unit_id": 5,
+    "value": 5.350982608232837e-22,
+    "value_str": "0.0000",
+    "orig_x": -63.9,
+    "orig_y": 44.3,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-64.0, 44.2], [-63.8, 44.2], [-63.8, 44.400000000000006], [-64.0, 44.400000000000006], [-64.0, 44.2]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 6,
+  "properties": {
+    "unit_id": 6,
+    "value": 0.0002849304888765857,
+    "value_str": "0.0003",
+    "orig_x": -63.7,
+    "orig_y": 44.3,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-63.8, 44.2], [-63.599999999999994, 44.2], [-63.599999999999994, 44.400000000000006], [-63.8, 44.400000000000006], [-63.8, 44.2]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 7,
+  "properties": {
+    "unit_id": 7,
+    "value": 1.0,
+    "value_str": "1.0000",
+    "orig_x": -63.5,
+    "orig_y": 44.3,
+    "fillColor": "#fde725"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-63.6, 44.2], [-63.4, 44.2], [-63.4, 44.400000000000006], [-63.6, 44.400000000000006], [-63.6, 44.2]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 8,
+  "properties": {
+    "unit_id": 8,
+    "value": 2.313219100784526e-11,
+    "value_str": "0.0000",
+    "orig_x": -63.3,
+    "orig_y": 44.3,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-63.4, 44.2], [-63.199999999999996, 44.2], [-63.199999999999996, 44.400000000000006], [-63.4, 44.400000000000006], [-63.4, 44.2]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 9,
+  "properties": {
+    "unit_id": 9,
+    "value": 4.344215751052094e-29,
+    "value_str": "0.0000",
+    "orig_x": -63.9,
+    "orig_y": 44.5,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-64.0, 44.4], [-63.8, 44.4], [-63.8, 44.6], [-64.0, 44.6], [-64.0, 44.4]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 10,
+  "properties": {
+    "unit_id": 10,
+    "value": 2.31321910078386e-11,
+    "value_str": "0.0000",
+    "orig_x": -63.7,
+    "orig_y": 44.5,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-63.8, 44.4], [-63.599999999999994, 44.4], [-63.599999999999994, 44.6], [-63.8, 44.6], [-63.8, 44.4]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 11,
+  "properties": {
+    "unit_id": 11,
+    "value": 8.118538349140293e-8,
+    "value_str": "0.0000",
+    "orig_x": -63.5,
+    "orig_y": 44.5,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-63.6, 44.4], [-63.4, 44.4], [-63.4, 44.6], [-63.6, 44.6], [-63.6, 44.4]]]
+  }
+},
+{
+  "type": "Feature",
+  "id": 12,
+  "properties": {
+    "unit_id": 12,
+    "value": 1.8779957979682952e-18,
+    "value_str": "0.0000",
+    "orig_x": -63.3,
+    "orig_y": 44.5,
+    "fillColor": "#440154"
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[[-63.4, 44.4], [-63.199999999999996, 44.4], [-63.199999999999996, 44.6], [-63.4, 44.6], [-63.4, 44.4]]]
+  }
+}]};
+
+function styleFeature(feature) {
+  return {
+    fillColor: feature.properties.fillColor,
+    weight: 1.0,
+    opacity: 0.9,
+    color: '#475569',
+    fillOpacity: 0.82
+  };
+}
+
+function highlightFeature(e) {
+  var layer = e.target;
+  layer.setStyle({
+    weight: 2.5,
+    color: '#38bdf8',
+    fillOpacity: 0.95
+  });
+  layer.bringToFront();
+}
+
+function resetHighlight(e) {
+  geojsonLayer.resetStyle(e.target);
+}
+
+var geojsonLayer = L.geoJSON(geojsonData, {
+  style: styleFeature,
+  onEachFeature: function(feature, layer) {
+    layer.on({
+      mouseover: highlightFeature,
+      mouseout: resetHighlight
+    });
+    var props = feature.properties;
+    var popupContent = '<div class="TethysBayes-popup">' +
+      '<div class="TethysBayes-popup-title">Unit #' + props.unit_id + '</div>' +
+      '<div class="TethysBayes-popup-row"><span class="TethysBayes-popup-label">HSI:</span><span class="TethysBayes-popup-val">' + props.value_str + '</span></div>' +
+      '</div>';
+    layer.bindPopup(popupContent);
+  }
+}).addTo(map);
+
+// Fit map bounds with 1:1 aspect ratio
+var bounds = [[44.0, -64.0], [44.6, -63.199999999999996]];
+map.fitBounds(bounds, { padding: [25, 25] });
+
+function resetMapView() {
+  map.fitBounds(bounds, { padding: [25, 25] });
+}
+
+// Legend Control
+var legend = L.control({ position: 'bottomright' });
+legend.onAdd = function(map) {
+  var div = L.DomUtil.create('div', 'TethysBayes-legend');
+  div.innerHTML = '<div class="TethysBayes-legend-title">HSI</div>' +
+    '<div class="TethysBayes-colorbar" style="background: linear-gradient(to right, #440154, #481567, #482677, #453781, #404688, #3b528b, #365d8d, #31688e, #2c728e, #287c8e, #24868e, #21908d, #1f9a8a, #20a486, #27ad81, #35b779, #4ac16d, #63cb5f, #80d350, #9fda3a, #c0df26, #dee318, #fde725);"></div>' +
+    '<div class="TethysBayes-colorbar-labels">' +
+    '<span>0.00</span>' +
+    '<span>0.39</span>' +
+    '<span>0.78</span>' +
+    '</div>';
+  return div;
+};
+legend.addTo(map);
+
+L.control.layers(baseLayers, { "Choropleth Layer": geojsonLayer }, { position: 'topright' }).addTo(map);
+
+  </script>
+</body>
+</html>

@@ -177,10 +177,12 @@
                 @test polygons_intersect(sq1, sq2)
                 @test !polygons_intersect(sq1, sq3)
 
-                # TethysShapefileExt activation
+                # TethysShapefileExt activation (Shapefile is an optional test dep)
                 @test_throws ErrorException Tethys.Partitioning.load_shapefile_to_libgeos("missing.shp")
-                @eval using Shapefile
-                @test Base.get_extension(Tethys, :TethysShapefileExt) !== nothing
+                if Base.find_package("Shapefile") !== nothing
+                    @eval using Shapefile
+                    @test Base.get_extension(Tethys, :TethysShapefileExt) !== nothing
+                end
 
                 # Phase 1 & 2 invariant regression tests
                 @test to_positive_down([0.0, -10.0, -20.0]) == ([0.0, 10.0, 20.0], true)

@@ -1,0 +1,21 @@
+# ==============================================================================
+#  Tethys/default_storage.toml -- shared lakehouse locations (user-editable)
+# ==============================================================================
+#
+#  Central configuration for the lakehouse roots used across the Tethys
+#  ecosystem. Paths are resolved relative to this file's directory (the Tethys
+#  package directory), so a relative value is stable regardless of the caller's
+#  working directory.
+# ==============================================================================
+
+[storage]
+# Acquisition registry root (TethysClimateData manifest products, raw /
+# discretized / modelled tiers).
+store_root = "../lakehouse/Tethys"
+
+# Bathymetry and coastline repository root (TethysBathy products, raw /
+# processed / derived tiers). Falls back to `store_root` when absent.
+bathy_store_root = "../lakehouse/TethysBathy"
+
+# Verify SHA-256 digests recorded in the catalog before products are reused.
+verify_checksum = true

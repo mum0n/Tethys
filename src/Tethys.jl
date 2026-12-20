@@ -213,4 +213,19 @@ export
     # Run state tracking and purging
     RunStateTarget, run_state_targets, confirm_run_state_purge, apply_run_state_purge, purge_run_state
 
+# ==============================================================================
+# Consolidated submodules (formerly the separate packages TethysClimateData,
+# TethysPlots and TethysBathy). They are included in dependency order and their
+# public APIs are re-exported, so `using Tethys` provides what `using` each of
+# the former packages did.
+# ==============================================================================
+
+include("climatedata/TethysClimateData.jl")
+include("plots/TethysPlots.jl")
+include("bathy/TethysBathy.jl")
+
+@reexport using .TethysClimateData
+@reexport using .TethysPlots
+@reexport using .TethysBathy
+
 end # module Tethys
