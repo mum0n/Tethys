@@ -9,6 +9,8 @@
 #   make epub       build an EPUB version
 #   make view       open the PDF
 #   make clean      remove LaTeX and pandoc intermediates
+#   make pull       fetch and merge the latest changes from GitHub
+#   make push       upload local commits to GitHub
 #
 # Requirements: Julia (for figures), pandoc, and a LaTeX installation
 # providing lualatex (for the PDF target). Figure generation runs in the
@@ -35,7 +37,7 @@ PANDOC_COMMON = --from=markdown+tex_math_dollars+tex_math_single_backslash --cit
 PANDOC_PDF    = $(PANDOC_COMMON) --standalone --pdf-engine=$(PDFENGINE)
 PANDOC_HTML   = $(PANDOC_COMMON) --standalone --to=html5 --mathjax --embed-resources
 
-.PHONY: all figures pdf html docx epub view clean
+.PHONY: all figures pdf html docx epub view clean push pull
 
 all: pdf
 
@@ -75,3 +77,14 @@ view: $(PDF)
 clean:
 	rm -f *.aux *.bbl *.bcf *.blg *.log *.out *.run.xml *.spl *.toc *.lof *.lot *.fls *.fdb_latexmk
 endif
+
+# =============================================================================
+# Git synchronization
+# =============================================================================
+
+pull:
+	git pull
+
+push:
+	git push
+
