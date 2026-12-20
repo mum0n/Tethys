@@ -23,7 +23,8 @@ TethysFlow, TethysDrift, TethysPath, TethysBio, ...
   Natural Earth coastlines, Open-Meteo winds, WOA23 hydrography, TPXO9 tides,
   Copernicus Marine physics, and CDS atmospheric reanalysis.
 - `DATA_SOURCES`: the provenance registry (title, kind, URL, cache path,
-  license, keyless access, SHA-256 verification) and `fetch_input`.
+  license, keyless access, SHA-256 verified when a digest is recorded) and
+  `fetch_input`.
 - The medallion lakehouse location (`store_root`, `store_path`,
   `storage_config`) configured by `default_storage.toml`.
 - `TethysDataCatalog` and `DatasetEntry`: the shared product registry with
@@ -85,4 +86,5 @@ julia --project=TethysClimateData -e 'using Pkg; Pkg.test()'
 ```
 
 The suite covers storage configuration, the source registry, the catalog
-round trip, and bathymetry grid access; it is offline.
+round trip, the regional cube axes and provenance, and bathymetry grid
+access; it is offline.

@@ -14,9 +14,11 @@ lakehouse.
 - **One access point**: every project requests environmental products from
   this package rather than downloading them independently.
 - **Provenance first**: every product is declared in `DATA_SOURCES` with a
-  licence, URL, cache path, and SHA-256 verification.
+  licence, URL and cache path. A recorded SHA-256 (`DataSource.sha256`) is
+  verified on download; none is recorded yet.
 - **Explicit failure**: an unknown source or an unavailable product raises
-  with the information needed to fix the request; no silent substitution.
+  with the information needed to fix the request; a fallback that remains is
+  labelled rather than passed off as measured data.
 """
 module TethysClimateData
 

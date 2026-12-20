@@ -52,9 +52,70 @@ using TethysClimateData
         end
     end
 
+    @testset "Cache tier and grid coverage invariants" begin
+        root = store_root()
+        bathy = TethysClimateData.DATA_SOURCES[:bathymetry]
+        @test TethysClimateData.Manifest._tier_matches_cache(
+            joinpath(root, "discretized", "x.zarr"), bathy)
+        @test !TethysClimateData.Manifest._tier_matches_cache(
+            joinpath(root, "raw", "x.zarr"), bathy)
+        # A tier-free template (outside the store) matches any declared tier.
+        @test TethysClimateData.Manifest._tier_matches_cache(
+            joinpath(tempdir(), "standalone.zarr"), bathy)
+        # The derived grid must reach the requested upper bound even when the
+        # step does not divide the span, or the last partial cell is dropped.
+        lon, lat = TethysClimateData._benthic_grid(
+            (-66.0, -64.0), (43.0, 45.0), nothing, nothing, 0.3)
+        @test lon[end] >= -64.0
+        @test lat[end] >= 45.0
+    end
+
+    @testset "Lakehouse checksum is order-independent" begin
+        mktempdir() do t1
+            mkpath(joinpath(t1, "b"))
+            write(joinpath(t1, "a.txt"), "alpha")
+            write(joinpath(t1, "b", "c.txt"), "beta")
+            mktempdir() do t2
+                mkpath(joinpath(t2, "b"))
+                write(joinpath(t2, "b", "c.txt"), "beta")
+                write(joinpath(t2, "a.txt"), "alpha")
+                @test compute_lakehouse_checksum(t1) == compute_lakehouse_checksum(t2)
+            end
+        end
+    end
+
+    @testset "Regional cube axes and provenance" begin
+        mktempdir() do tmp
+            out_path = joinpath(tmp, "cube.zarr")
+            cfg_path = joinpath(tmp, "cube.toml")
+            write(cfg_path, """
+            region_name = "cube_test"
+            lon_min = -66.0
+            lon_max = -64.0
+            lat_min = 43.0
+            lat_max = 45.0
+            resolution_deg = 0.5
+            depth_levels = [0.0, 10.0, 50.0]
+            time_mode = "climatology"
+            climatology_months = [1, 2]
+            variables = []
+            output_path = "$(replace(out_path, '\\' => '/'))"
+            """)
+            cfg = load_cube_config(cfg_path)
+            out = assimilate_regional_cube(cfg; verbose = false)
+            @test normpath(out) == normpath(out_path)
+            for var in ("lon", "lat", "depth", "month", "_provenance")
+                @test isdir(joinpath(out_path, var))
+            end
+        end
+    end
+
     @testset "Bathymetry grid access" begin
         mktempdir() do tmp
-            bathy_mat = [-50.0 -60.0 -70.0; -60.0 -80.0 -60.0; -70.0 -60.0 -50.0]
+            # Deliberately asymmetric: on a square grid a transposed read of a
+            # symmetric matrix is invisible, so this one must fail if (lon, lat)
+            # and (lat, lon) are ever swapped.
+            bathy_mat = [-50.0 -61.0 -72.0; -59.0 -80.0 -63.0; -68.0 -57.0 -52.0]
             path = joinpath(tmp, "bathy.zarr")
             d_lon = Dimension(name = :lon, size = 3, coords = [-65.0, -64.0, -63.0])
             d_lat = Dimension(name = :lat, size = 3, coords = [42.0, 43.0, 44.0])
@@ -72,6 +133,7 @@ using TethysClimateData
                 lon_range = (-65.0, -63.0), lat_range = (42.0, 44.0),
                 source = path)
             @test size(grid.elevation) == (3, 3)
+            @test Array(grid.elevation) == bathy_mat
         end
     end
 end

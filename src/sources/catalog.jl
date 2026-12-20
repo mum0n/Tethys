@@ -32,6 +32,10 @@ using HTTP
     
     This is the core metadata record that tracks what datasets are available,
     where they are located, and how to access them.
+
+    `tier` uses the medallion vocabulary shared with the manifest: `:raw`,
+    `:discretized`, or `:modelled`. Registration and updates reject other values;
+    loading an older catalog preserves whatever it stored.
 """
 @kwdef mutable struct DatasetEntry
     # Core identification
@@ -59,7 +63,7 @@ using HTTP
     notes::String = ""                            # Additional notes
     
     # Lakehouse tiering & lineage
-    tier::Symbol = :raw                           # :raw (bronze), :processed (silver), :derived (gold)
+    tier::Symbol = :raw                           # :raw | :discretized | :modelled
     producer::String = ""                         # Source project/org (e.g. "NOAA", "TethysFlow.jl")
     derived_from::Vector{Symbol} = Symbol[]       # Upstream dataset keys in catalog used to build this
     checksum::String = ""                         # SHA-256 digest of stored artifact
@@ -75,6 +79,15 @@ using HTTP
     access_count::Int = 0                         # Number of times this dataset has been accessed
     last_accessed::DateTime = Dates.now()         # When it was last accessed
     total_download_size::UInt64 = 0               # Total bytes downloaded for this dataset
+end
+
+const _KNOWN_TIERS = (:raw, :discretized, :modelled)
+
+function _check_tier(tier::Symbol)
+    tier in _KNOWN_TIERS || throw(ArgumentError(
+        "Unknown dataset tier $(repr(tier)). Known tiers: " *
+        join(string.(_KNOWN_TIERS), ", ") * "."))
+    return tier
 end
 
 """
@@ -238,7 +251,8 @@ end
 """
     load_catalog!(catalog::TethysDataCatalog, file::String) -> TethysDataCatalog
 
-Load catalog entries from a TOML catalog file.
+Load catalog entries from a TOML catalog file, replacing the catalog's existing
+entries and indices rather than merging into them.
 
 # Inputs
 - `catalog`: Target `TethysDataCatalog` to populate.
@@ -269,6 +283,12 @@ function load_catalog!(catalog::TethysDataCatalog, file::String)
     end
     catalog.readonly = Bool(get(head, "readonly", false))
     catalog.auto_save = Bool(get(head, "auto_save", true))
+
+    # A load replaces the catalog's contents; it does not merge into them. Without this
+    # reset a second load duplicated every name-index UUID and left stale key mappings.
+    empty!(catalog.entries)
+    empty!(catalog.key_index)
+    empty!(catalog.name_index)
 
     rows = get(data, "dataset", [])
     for row in rows
@@ -310,12 +330,13 @@ function save_catalog(catalog::TethysDataCatalog, file::String = "")
         throw(ArgumentError("Catalog is read-only and cannot be saved"))
     end
 
+    # Stamp before serializing: the header written below is the file's record of when
+    # it was saved, so setting it afterwards left the persisted timestamp one save stale.
+    catalog.updated = Dates.now()
+
     entry_tables = Vector{Dict{String, Any}}()
     for e in _toml_entry_order(values(catalog.entries))
         t = _toml_value(_serialize_entry(e))
-        for vol in ("access_count", "last_accessed", "total_download_size")
-            delete!(t, vol)
-        end
         dims = Dict{String, Any}()
         for (name, dim) in pairs(e.dimensions)
             ser = _toml_value(_serialize_dimension(dim))
@@ -350,7 +371,6 @@ function save_catalog(catalog::TethysDataCatalog, file::String = "")
         rethrow(e)
     end
 
-    catalog.updated = Dates.now()
     return nothing
 end
     
@@ -556,12 +576,9 @@ function register_dataset!(catalog::TethysDataCatalog, entry::DatasetEntry)::UUI
     if catalog.readonly
         throw(ArgumentError("Catalog is read-only and cannot be modified"))
     end
-    
-    # Generate UUID if not provided
-    if entry.uuid == UUIDs.uuid4()
-        entry.uuid = UUIDs.uuid4()
-    end
-    
+
+    _check_tier(entry.tier)
+
     # Check for conflicts with key index
     if entry.key !== Symbol("") && haskey(catalog.key_index, entry.key)
         existing_uuid = catalog.key_index[entry.key]
@@ -625,7 +642,15 @@ function unregister_dataset!(catalog::TethysDataCatalog, uuid::UUID)::Bool
     
     # Remove entry
     delete!(catalog.entries, uuid)
-    
+
+    # Lineage is a reference to a key, so removing the entry must remove the references
+    # too -- otherwise a later entry reusing the key inherits someone else's ancestry.
+    if entry.key !== Symbol("")
+        for other in values(catalog.entries)
+            filter!(k -> k != entry.key, other.derived_from)
+        end
+    end
+
     # Update timestamps
     catalog.updated = Dates.now()
     catalog.stats_dirty = true
@@ -652,9 +677,28 @@ function update_dataset!(catalog::TethysDataCatalog, uuid::UUID, updates::Pair..
     # fact left a stale key behind and made a rename raise KeyError on the old name.
     old_key = entry.key
     old_name = entry.name
+    updates_dict = Dict{Symbol, Any}(updates)
+
+    # A rename must not steal another entry's key: `register_dataset!` forbids duplicate
+    # keys, and the index update below would otherwise overwrite the other entry's mapping.
+    if haskey(updates_dict, :key)
+        new_key = Symbol(updates_dict[:key])
+        if new_key !== old_key && new_key !== Symbol("")
+            existing_uuid = get(catalog.key_index, new_key, nothing)
+            if existing_uuid !== nothing && existing_uuid != entry.uuid &&
+               haskey(catalog.entries, existing_uuid)
+                existing_entry = catalog.entries[existing_uuid]
+                throw(ArgumentError(
+                    "Dataset key '$(new_key)' already exists for entry " *
+                    "'$(existing_entry.name)' (UUID: $(existing_entry.uuid)). " *
+                    "Use a different key or unregister first."))
+            end
+        end
+    end
+    haskey(updates_dict, :tier) && _check_tier(Symbol(updates_dict[:tier]))
 
     # Apply updates
-    for (key, value) in updates
+    for (key, value) in updates_dict
         if hasfield(DatasetEntry, key)
             setfield!(entry, key, value)
         else
@@ -668,8 +712,6 @@ function update_dataset!(catalog::TethysDataCatalog, uuid::UUID, updates::Pair..
     catalog.stats_dirty = true
     
     # Handle index updates if key, name, temporal_coverage, spatial_bounds, or variables changed
-    # `dict(pairs...)` does not exist: build the update dict from the varargs directly.
-    updates_dict = Dict{Symbol, Any}(updates)
     if haskey(updates_dict, :key) || haskey(updates_dict, :name) ||
        haskey(updates_dict, :temporal_coverage) || haskey(updates_dict, :spatial_bounds) ||
        haskey(updates_dict, :variables)
@@ -756,6 +798,36 @@ function get_datasets_by_name(catalog::TethysDataCatalog, name::String)::Vector{
 end
 
 """
+    _lon_segments(lo::Real, hi::Real) -> Vector{Tuple{Float64, Float64}}
+
+Split a longitude interval into one or two monotonic segments in `[-180, 180]`.
+`hi < lo` is read as an interval crossing the antimeridian eastward, and a span of
+360 degrees or more is the whole circle.
+"""
+function _lon_segments(lo::Real, hi::Real)
+    width = Float64(hi) - Float64(lo)
+    width < 0 && (width += 360.0)
+    width >= 360.0 && return [(-180.0, 180.0)]
+    start = mod(Float64(lo) + 180.0, 360.0) - 180.0
+    stop = start + width
+    stop <= 180.0 && return [(start, stop)]
+    return [(start, 180.0), (-180.0, stop - 360.0)]
+end
+
+"""
+    _lon_intervals_overlap(a_lo, a_hi, b_lo, b_hi) -> Bool
+
+Whether two longitude intervals overlap after both are normalized to `[-180, 180]`,
+so 0..360 entries match -180..180 requests.
+"""
+function _lon_intervals_overlap(a_lo, a_hi, b_lo, b_hi)
+    for (a1, a2) in _lon_segments(a_lo, a_hi), (b1, b2) in _lon_segments(b_lo, b_hi)
+        a1 <= b2 && b1 <= a2 && return true
+    end
+    return false
+end
+
+"""
     find_datasets(catalog::TethysDataCatalog; 
                   name::Union{Nothing, String} = nothing,
                   key::Union{Nothing, Symbol} = nothing,
@@ -773,6 +845,12 @@ end
 
     Find datasets matching various criteria.
     Returns vector of matching entries, sorted by priority (descending) then name.
+
+    `spatial_bounds` is `(min_lon, max_lon, min_lat, max_lat)`. Longitudes are
+    normalized before the overlap test, so 0..360 entries match -180..180 requests;
+    an interval with `max_lon < min_lon` is read as crossing the antimeridian, and a
+    span of 360 degrees or more as the whole circle. Bounds are otherwise treated as
+    plain axis-aligned boxes: no geodesic, polar, or polygon handling is attempted.
 """
 function find_datasets(catalog::TethysDataCatalog; 
                        name::Union{Nothing, String} = nothing,
@@ -843,8 +921,9 @@ function find_datasets(catalog::TethysDataCatalog;
         if !(spatial_bounds === nothing)
             req_min_lon, req_max_lon, req_min_lat, req_max_lat = spatial_bounds
             entry_min_lon, entry_max_lon, entry_min_lat, entry_max_lat = entry.spatial_bounds
-            if entry_max_lon < req_min_lon || req_max_lon < entry_min_lon ||
-               entry_max_lat < req_min_lat || req_max_lat < entry_min_lat
+            if entry_max_lat < req_min_lat || req_max_lat < entry_min_lat ||
+               !_lon_intervals_overlap(entry_min_lon, entry_max_lon,
+                                       req_min_lon, req_max_lon)
                 continue  # No overlap
             end
         end
@@ -922,6 +1001,9 @@ end
     Returns the dataset entry.
 """
 function access_dataset!(catalog::TethysDataCatalog, uuid::UUID)::DatasetEntry
+    if catalog.readonly
+        throw(ArgumentError("Catalog is read-only and cannot be modified"))
+    end
     if !haskey(catalog.entries, uuid)
         throw(ArgumentError("Dataset entry not found: $uuid"))
     end
@@ -947,6 +1029,9 @@ end
     Returns the dataset entry.
 """
 function record_download!(catalog::TethysDataCatalog, uuid::UUID, bytes_downloaded::UInt64)::DatasetEntry
+    if catalog.readonly
+        throw(ArgumentError("Catalog is read-only and cannot be modified"))
+    end
     if !haskey(catalog.entries, uuid)
         throw(ArgumentError("Dataset entry not found: $uuid"))
     end
@@ -1066,9 +1151,15 @@ function publish_dataset!(
         spatial_bounds = spatial_bounds,
         temporal_coverage = temporal_coverage,
         notes = notes,
-        checksum = compute_hash && ispath(location) ?
-            parentmodule(@__MODULE__).LakehouseModule.compute_lakehouse_checksum(location) : ""
+        checksum = ""
     )
+    if compute_hash
+        # Hash what a reader will actually open: `dataset_location` resolves a relative
+        # `location` against `lakehouse_dir()`, so hashing the raw field would miss it.
+        resolved = dataset_location(entry)
+        entry.checksum = ispath(resolved) ?
+            parentmodule(@__MODULE__).LakehouseModule.compute_lakehouse_checksum(resolved) : ""
+    end
     return publish_dataset!(catalog, entry; save_now = save_now)
 end
 
@@ -1119,8 +1210,9 @@ end
     GlobalCatalog
 
     A lazy-initialized global catalog instance for convenient access.
-    The catalog is created on first access, so merely loading this package
-    does not bind to ~/.geodata or trigger any I/O.
+    The catalog is created on first access from `default_catalog_path()`
+    (`<lakehouse>/catalog.toml`), so merely loading this package does not bind to a
+    catalog file or trigger any I/O.
 """
 const GlobalCatalog = Ref{Union{Nothing, TethysDataCatalog}}(nothing)
 

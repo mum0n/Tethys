@@ -7,6 +7,169 @@ using NCDatasets
 using Random
 using Statistics
 
+# ------------------------------------------------------------------------------
+# Request records and destination backends
+# ------------------------------------------------------------------------------
+
+"""
+    _destination_backend(destination, requested = nothing) -> Symbol
+
+The storage backend a bathymetry destination names, or an error when the caller's
+`requested` backend contradicts it.
+
+A backend has to match the destination: a Zarr group is a directory and a NetCDF file is
+not, so writing one where the other is named leaves a path that only the writer that made
+it can open. The extension decides when it names a backend; otherwise Tethys' registry
+inspects the path.
+"""
+function _destination_backend(destination::AbstractString, requested = nothing)
+    lower = lowercase(String(destination))
+    named = if endswith(lower, ".zarr") || occursin(".zarr/", lower) ||
+               occursin(".zarr\\", lower)
+        :zarr
+    elseif endswith(lower, ".nc")
+        :ncdatasets
+    elseif endswith(lower, ".parquet")
+        :geoparquet
+    else
+        infer_backend(destination)
+    end
+    requested === nothing && return named
+    want = Symbol(lowercase(string(requested)))
+    (want === :netcdf || want === :nc) && (want = :ncdatasets)
+    want === named || error(
+        "Backend $(repr(requested)) does not match destination $(repr(destination)), " *
+        "which names the $(named) backend. Write Zarr only to a .zarr/directory path and " *
+        "NetCDF only to a .nc path, or change the destination.")
+    return named
+end
+
+"""
+    _remove_incompatible_destination(destination, backend) -> Nothing
+
+Remove `destination` when it holds something `backend` cannot write into: a Zarr backend
+needs a directory store, a NetCDF backend needs a file. A compatible destination is left
+to the writer's own `overwrite` handling.
+"""
+function _remove_incompatible_destination(destination::AbstractString, backend::Symbol)
+    ispath(destination) || return nothing
+    compatible = if backend === :zarr
+        isdir(destination) &&
+            (isfile(joinpath(destination, ".zgroup")) ||
+             isfile(joinpath(destination, ".zattrs")) ||
+             isfile(joinpath(destination, ".zarray")))
+    elseif backend === :ncdatasets
+        isfile(destination)
+    else
+        true
+    end
+    compatible || rm(destination; recursive = true, force = true)
+    return nothing
+end
+
+"""
+    _bathymetry_request_attrs(; source, lon_range, lat_range,
+                              dataset_id = nothing, stride = nothing) -> Dict{String, Any}
+
+The request record written into a saved bathymetry artefact, so a later call can tell
+whether the cache answers *its* request rather than merely existing at the same path.
+"""
+function _bathymetry_request_attrs(; source, lon_range, lat_range,
+                                  dataset_id = nothing, stride = nothing)
+    lo_lon = min(Float64(lon_range[1]), Float64(lon_range[2]))
+    hi_lon = max(Float64(lon_range[1]), Float64(lon_range[2]))
+    lo_lat = min(Float64(lat_range[1]), Float64(lat_range[2]))
+    hi_lat = max(Float64(lat_range[1]), Float64(lat_range[2]))
+    attrs = Dict{String, Any}(
+        "bathymetry_source" => string(source),
+        "bathymetry_lon_min" => lo_lon,
+        "bathymetry_lon_max" => hi_lon,
+        "bathymetry_lat_min" => lo_lat,
+        "bathymetry_lat_max" => hi_lat,
+    )
+    dataset_id === nothing || (attrs["erddap_dataset_id"] = string(dataset_id))
+    stride === nothing || (attrs["erddap_stride"] = Int(stride))
+    return attrs
+end
+
+"""
+    _request_attrs_match(ds, expected) -> Bool
+
+Whether `ds` carries every attribute in `expected`. Missing attributes are a mismatch:
+an artefact written before the request was recorded cannot be shown to answer it.
+"""
+function _request_attrs_match(ds::TethysDataset, expected::AbstractDict)
+    for (key, wanted) in expected
+        stored = get(ds.attrs, key, nothing)
+        stored === nothing && return false
+        if wanted isa Number
+            stored isa Number || return false
+            isapprox(Float64(stored), Float64(wanted); atol = 1e-9, rtol = 0) ||
+                return false
+        else
+            string(stored) == string(wanted) || return false
+        end
+    end
+    return true
+end
+
+"""
+    _bathymetry_cache_summary(ds) -> String
+
+What a cached bathymetry dataset actually holds, for a message that reports the read
+rather than the request: its recorded source and the lon/lat span of its axes.
+"""
+function _bathymetry_cache_summary(ds::TethysDataset)
+    source = get(ds.attrs, "bathymetry_source", get(ds.attrs, "source", "unknown"))
+    lon = try
+        axis(ds, :lon)[1]
+    catch
+        Float64[]
+    end
+    lat = try
+        axis(ds, :lat)[1]
+    catch
+        Float64[]
+    end
+    span = (isempty(lon) || isempty(lat)) ? "no lon/lat axes" :
+           "lon [$(minimum(lon)), $(maximum(lon))], " *
+           "lat [$(minimum(lat)), $(maximum(lat))]"
+    return "source $(source), $(span)"
+end
+
+"""
+    _check_erddap_bounds(ds, dataset_id, lon_range, lat_range) -> Nothing
+
+Refuse an ERDDAP response whose lon/lat coordinates do not lie inside the requested box
+(one grid cell of slack for the provider's snapping). A swapped-axis response is the
+usual reason, and it is detectable from the returned coordinates alone.
+"""
+function _check_erddap_bounds(ds::TethysDataset, dataset_id::AbstractString,
+                              lon_range::Tuple{Real, Real},
+                              lat_range::Tuple{Real, Real})
+    lons, _ = axis(ds, :lon)
+    lats, _ = axis(ds, :lat)
+    if isempty(lons) || isempty(lats)
+        error("ERDDAP dataset $(repr(dataset_id)) returned no lon/lat coordinates for " *
+              "lon [$(lon_range[1]), $(lon_range[2])], " *
+              "lat [$(lat_range[1]), $(lat_range[2])].")
+    end
+    lo_lon, hi_lon = minmax(Float64(lon_range[1]), Float64(lon_range[2]))
+    lo_lat, hi_lat = minmax(Float64(lat_range[1]), Float64(lat_range[2]))
+    dlon = length(lons) > 1 ? maximum(abs, diff(sort(lons))) : 0.0
+    dlat = length(lats) > 1 ? maximum(abs, diff(sort(lats))) : 0.0
+    tol_lon, tol_lat = max(dlon, 0.01), max(dlat, 0.01)
+    inside = minimum(lons) >= lo_lon - tol_lon && maximum(lons) <= hi_lon + tol_lon &&
+             minimum(lats) >= lo_lat - tol_lat && maximum(lats) <= hi_lat + tol_lat
+    inside && return nothing
+    error("ERDDAP dataset $(repr(dataset_id)) returned lon " *
+          "[$(minimum(lons)), $(maximum(lons))], lat " *
+          "[$(minimum(lats)), $(maximum(lats))] for a request of lon " *
+          "[$(lo_lon), $(hi_lon)], lat [$(lo_lat), $(hi_lat)]. The response does not " *
+          "match the request: check the axis order the dataset declares, since a " *
+          "swapped lon/lat response is the usual cause.")
+end
+
 """
     fetch_erddap_bathymetry(;
         dataset_id::AbstractString = "ETOPO_2022_v1_15s",
@@ -14,23 +177,30 @@ using Statistics
         lat_range::Tuple{Real, Real} = (40.0, 48.5),
         stride::Int = 1,
         output_path::AbstractString = joinpath("inputs", "bathymetry.zarr"),
-        backend::Symbol = :zarr,
+        backend = nothing,
+        force::Bool = false,
         verbose::Bool = true
     ) -> TethysDataset
 
 Fetch bathymetry from NOAA ERDDAP and save as a TethysDataset.
 
 # Arguments
-- `dataset_id`: ERDDAP dataset ID (e.g., "ETOPO_2022_v1_15s", "etopo180", "srtm30plus")
+- `dataset_id`: ERDDAP dataset ID ("ETOPO_2022_v1_15s", "etopo180", "srtm30plus")
 - `lon_range`: Longitude bounds (min, max) in degrees east
 - `lat_range`: Latitude bounds (min, max) in degrees north
 - `stride`: Subsampling stride (1 = full resolution)
 - `output_path`: Destination path (Zarr directory or NetCDF file)
-- `backend`: Storage backend (:zarr, :ncdatasets)
+- `backend`: Storage backend; inferred from `output_path` when omitted, and an explicit
+  backend that contradicts it is an error
+- `force`: Ignore a cached destination and fetch again
 - `verbose`: Print progress messages
 
 # Returns
-TethysDataset with elevation, lon, lat coordinates.
+TethysDataset with the provider's elevation variable -- `z` for the default ETOPO
+dataset, `altitude` or `elevation` for the others -- and lon/lat coordinates.
+
+A cached destination is reused only when it records the same dataset id, bounds and
+stride; a cache written for another request is refetched.
 """
 function fetch_erddap_bathymetry(;
     dataset_id::AbstractString = "ETOPO_2022_v1_15s",
@@ -38,15 +208,39 @@ function fetch_erddap_bathymetry(;
     lat_range::Tuple{Real, Real} = (40.0, 48.5),
     stride::Int = 1,
     output_path::AbstractString = joinpath("inputs", "bathymetry.zarr"),
-    backend::Symbol = :zarr,
+    backend = nothing,
     force::Bool = false,
     verbose::Bool = true
 )
-    # Reuse the cached store: the manifest already resolved the destination, and
-    # re-downloading a gridded product to rebuild an identical store is wasted work.
+    min_lon, max_lon = minmax(Float64(lon_range[1]), Float64(lon_range[2]))
+    min_lat, max_lat = minmax(Float64(lat_range[1]), Float64(lat_range[2]))
+    request = _bathymetry_request_attrs(; source = :etopo,
+                                        lon_range = (min_lon, max_lon),
+                                        lat_range = (min_lat, max_lat),
+                                        dataset_id = dataset_id, stride = stride)
+    dest_backend = _destination_backend(output_path, backend)
+
+    # Reuse the cached store only when it answers this request: the manifest already
+    # resolved the destination, but a path alone does not say which subset it holds.
     if !force && is_cached(output_path)
-        verbose && println("Using cached bathymetry at $(output_path)")
-        return load_dataset(output_path; backend = backend)
+        cached = try
+            load_dataset(output_path)
+        catch err
+            verbose && println("Cached bathymetry at $(output_path) could not be read " *
+                               "($(first(split(sprint(showerror, err), '\n')))); refetching.")
+            nothing
+        end
+        if cached !== nothing && _request_attrs_match(cached, request)
+            verbose && println("Using cached bathymetry at $(output_path) " *
+                               "($(_bathymetry_cache_summary(cached)))")
+            return cached
+        end
+        if cached !== nothing
+            verbose && println(
+                "Cached bathymetry at $(output_path) was not written for this request " *
+                "(dataset $(dataset_id), lon [$(min_lon), $(max_lon)], " *
+                "lat [$(min_lat), $(max_lat)], stride $(stride)); refetching.")
+        end
     end
 
     erddap_vars = Dict(
@@ -54,13 +248,14 @@ function fetch_erddap_bathymetry(;
         "etopo180"          => "altitude",
         "srtm30plus"        => "elevation"
     )
-    var = get(erddap_vars, dataset_id, "z")
+    var = get(erddap_vars, dataset_id, nothing)
+    var === nothing && error(
+        "Unknown ERDDAP bathymetry dataset_id $(repr(dataset_id)). Supported ids: " *
+        "$(join(sort!(collect(keys(erddap_vars))), ", ")).")
 
     # ERDDAP subset syntax uses literal brackets; encode them for a safe URL. The bounds are
     # ordered here rather than assumed from the caller: `lon_range` is a range, and handing
     # ERDDAP an inverted one returns an empty subset that loads without complaint.
-    min_lon, max_lon = minmax(lon_range...)
-    min_lat, max_lat = minmax(lat_range...)
     # Coordinate-value bounds are parenthesised at BOTH ends: the earlier code parenthesised
     # only the start -- `z[(45.0):1:46.9]` -- which ERDDAP answers with a 400. The dataset's
     # own `defaultGraphQuery` is `z[(start):(stop)][(start):(stop)]`, so mirror that, and
@@ -71,14 +266,25 @@ function fetch_erddap_bathymetry(;
           "$(var)%5B$(lat_rng)%5D%5B$(lon_rng)%5D"
 
     verbose && println("Fetching bathymetry from ERDDAP...")
-    # Scratch beside the destination on purpose: a large ERDDAP file must not land in the OS temp dir.
-    scratch = joinpath(dirname(output_path), ".bathymetry-$(dataset_id).nc")
-    download_to_path(url, scratch; verbose = verbose, retries = 2)
-    # Load the downloaded NetCDF and convert to TethysDataset
-    ds = load_dataset(scratch; backend=:ncdatasets)
-    # Save as Zarr (or other backend)
-    save_dataset(output_path, ds; backend = backend, overwrite = true)
-    rm(scratch, force=true)
+    mkpath(dirname(output_path))
+    # Scratch beside the destination on purpose: a large ERDDAP file must not land in the
+    # OS temp dir. Its name carries the request so two requests cannot share it, and it is
+    # removed whether the load, the bounds check, or the save fails.
+    scratch = joinpath(dirname(output_path),
+                       ".bathymetry-$(dataset_id)_lon$(min_lon)_$(max_lon)" *
+                       "_lat$(min_lat)_$(max_lat)_s$(stride).nc")
+    ds = try
+        download_to_path(url, scratch; verbose = verbose, retries = 2)
+        loaded = load_dataset(scratch; backend = :ncdatasets)
+        _check_erddap_bounds(loaded, dataset_id, (min_lon, max_lon),
+                             (min_lat, max_lat))
+        merge!(loaded.attrs, request)
+        _remove_incompatible_destination(output_path, dest_backend)
+        save_dataset(output_path, loaded; backend = dest_backend, overwrite = true)
+        loaded
+    finally
+        rm(scratch; force = true)
+    end
     verbose && println("Saved bathymetry to $(output_path)")
     return ds
 end
@@ -107,13 +313,15 @@ function save_bathymetry(ds::TethysDataset, filepath::AbstractString; backend = 
 end
 
 """
-    _etopo_from_store_tile(; lon_range, lat_range, verbose) -> TethysDataset
+    _etopo_from_store_tile(; lon_range, lat_range, verbose) -> TethysDataset or nothing
 
 ETOPO read from the Tethys store — NumericalEarth's cached 15/60-arc-second relief tiles —
 subset to the domain and turned into a `(lon, lat)` `elevation` dataset. Reading the store's
-tile avoids re-downloading the whole relief model each run; the tile that spans the domain is
-chosen by parsing the hemisphere/quadrant from its filename. `lons`/`lats` come straight from
-the tile, `z` is the hyperslab over the domain.
+tile avoids re-downloading the whole relief model each run; a tile is first filtered by the
+hemisphere/quadrant in its filename, then accepted only if its own coordinate arrays span
+the domain. `lons`/`lats` come straight from the tile, `z` is the hyperslab over the domain.
+`nothing` is returned when no tile covers the domain, so the caller can fall back to a
+download.
 
 This supersedes both the ERDDAP URL fetch (whole-planet download each run) and the
 `NumericalEarth.regrid_bathymetry` shortcut, which built a grid with symbols NumericalEarth
@@ -153,20 +361,30 @@ function _etopo_from_store_tile(; lon_range::Tuple{Real, Real},
         return (lat = lat, lon = lon)
     end
 
+    # Choose a tile by what it actually spans, not only by what its name claims: the tiles
+    # carry global coordinate arrays even when the filename names a quadrant, and a tile
+    # that does not cover the domain would otherwise build a 0x0 dataset.
     tile = nothing
-    for f in tiles
+    for f in sort(tiles)
         c = tile_coverage(basename(f))
-        c === nothing && continue
-        if c.lat[1] <= min_lat && max_lat <= c.lat[2] && c.lon[1] <= min_lon && max_lon <= c.lon[2]
-            tile = f
-            break
+        if c !== nothing
+            (c.lat[1] <= min_lat && max_lat <= c.lat[2] &&
+             c.lon[1] <= min_lon && max_lon <= c.lon[2]) || continue
         end
-    end
-    # The tiles carry GLOBAL coordinate arrays even when the filename names a quadrant, so
-    # if no filename declares coverage, fall back to any available tile and let the arrays'
-    # own range decide (a domain outside them yields an empty subset, which is an error).
-    if tile === nothing && !isempty(tiles)
-        tile = first(sort(tiles))
+        candidate = Dataset(f)
+        try
+            if haskey(candidate, "lon") && haskey(candidate, "lat")
+                lon_c = candidate["lon"][:]
+                lat_c = candidate["lat"][:]
+                if minimum(lon_c) <= min_lon && max_lon <= maximum(lon_c) &&
+                   minimum(lat_c) <= min_lat && max_lat <= maximum(lat_c)
+                    tile = f
+                    break
+                end
+            end
+        finally
+            close(candidate)
+        end
     end
     # Not in the store: return `nothing` so the caller can fall back to a Tethys
     # download (store first, then fetch) rather than aborting the run.
@@ -181,6 +399,13 @@ function _etopo_from_store_tile(; lon_range::Tuple{Real, Real},
     lat = collect(Float64, ds["lat"][:])
     li = findall(x -> min_lat <= x <= max_lat, lat)
     lj = findall(x -> min_lon <= x <= max_lon, lon)
+    if isempty(li) || isempty(lj)
+        close(ds)
+        error("ETOPO tile $(basename(tile)) spans lon [$(minimum(lon)), " *
+              "$(maximum(lon))], lat [$(minimum(lat)), $(maximum(lat))] but the " *
+              "requested domain is lon [$(min_lon), $(max_lon)], " *
+              "lat [$(min_lat), $(max_lat)].")
+    end
     # The tile's first index is LONGITUDE: `z[lon, lat]`. Reading `z[lat, lon]` silently
     # transposes the whole relief model (a shelf read as the deep slope). Subset in (lon, lat)
     # order, keep it that way, and coerce the tile's `Union{Missing, Float32}` cells to a
@@ -205,7 +430,24 @@ function _etopo_from_store_tile(; lon_range::Tuple{Real, Real},
 end
 
 """
-    bathymetry(; source::Symbol = :etopo, lon_range, lat_range, tier = nothing) -> TethysDataset
+    regrid_bathymetry_from_etopo(; lon_range, lat_range, kwargs...) -> TethysDataset
+
+ETOPO 2022 relief for a domain, through the same path as
+`bathymetry_dataset(source = :etopo)`: the Tethys store's relief tile is subset to the
+domain when one covers it, and the ERDDAP product is fetched otherwise.
+
+`kwargs` are `bathymetry_dataset`'s keywords (`output_path`, `backend`, `force`,
+`verbose`, ...). This is the ETOPO arm of `bathymetry`'s dispatch, kept as a named
+function so the dispatch reads as one line per product.
+"""
+function regrid_bathymetry_from_etopo(; lon_range::Tuple{Real, Real},
+                                      lat_range::Tuple{Real, Real}, kwargs...)
+    return bathymetry_dataset(; source = :etopo, lon_range = lon_range,
+                              lat_range = lat_range, kwargs...)
+end
+
+"""
+    bathymetry(; source = :etopo, lon_range, lat_range, tier = nothing) -> TethysDataset
 
 Fetch or load bathymetry for a domain by named source.
 
@@ -223,25 +465,33 @@ Supported sources:
   It sits on a **different vertical datum**, so it is not interchangeable with `:etopo` and
   choosing it is a decision the caller configures, not something inferred here.
 
+`source` accepts the spellings `preferred_bathymetry_source` accepts -- `:etopo`,
+`"etopo2022"`, `"nwa"`, `"scotian_shelf"`, `"auto"`, and the rest of
+`BATHYMETRY_SOURCE_ALIASES` -- so a config string and an internal symbol name the same
+product. `"auto"` chooses by coverage, as it does there.
+
 An unknown `source` errors rather than falling back to `:etopo`. A silent fallback would
 hide a mistyped config value behind a plausible-looking bathymetry, and the run would
 proceed on a different product from the one requested without anyone learning of it.
 """
-function bathymetry(; source::Symbol = :etopo,
+function bathymetry(; source = :etopo,
                     lon_range::Tuple{Real, Real},
                     lat_range::Tuple{Real, Real},
                     tier = nothing,
                     kwargs...)
-    if source === :etopo
-        return regrid_bathymetry_from_etopo(; lon_range = lon_range, lat_range = lat_range,
-                                            kwargs...)
-    elseif source === :nwa
+    resolved = preferred_bathymetry_source(; source = source, lon_range = lon_range,
+                                           lat_range = lat_range)
+    if resolved === :etopo
+        return regrid_bathymetry_from_etopo(; lon_range = lon_range,
+                                            lat_range = lat_range,
+                                            tier = tier, kwargs...)
+    elseif resolved === :nwa
         return fetch_nwa_bathymetry(; lon_range = lon_range, lat_range = lat_range,
                                     kwargs...)
     else
-        known = isempty(keys(BATHYMETRY_SOURCES)) ? ":etopo, :nwa" :
-                join(sort!(collect(keys(BATHYMETRY_SOURCES))), ", ")
-        error("Unknown bathymetry source $(repr(source)). Known sources: $(known).")
+        declared = join(sort!(collect(keys(BATHYMETRY_SOURCES)); by = string), ", ")
+        error("No fetcher is registered for bathymetry source $(resolved). " *
+              "Declared sources: $(declared).")
     end
 end
 
@@ -430,6 +680,7 @@ end
                        lat_range::Tuple{Real, Real},
                        tier = nothing,
                        output_path::Union{Nothing, AbstractString} = nothing,
+                       backend = nothing,
                        force::Bool = false,
                        verbose::Bool = true,
                        kwargs...) -> TethysDataset
@@ -442,14 +693,19 @@ product, at which tier, obtained how", so a caller names a source and a range an
 nothing about formats or files. `output_path` is what makes the resolution durable and
 shared:
 
-- when given and already cached, that artefact is loaded and no product is re-fetched, so
-  every reader in a run sees the *same* sea floor;
+- when given and already cached for this request, that artefact is loaded and no product is
+  re-fetched, so every reader in a run sees the *same* sea floor;
 - when given and absent, the resolved product is fetched and saved there;
-- when absent, the product is returned in memory only.
+- when absent, the product is still written, under `inputs/` in the working directory, and
+  returned: that is a scratch location, not a durable home.
 
 `source` is passed through `preferred_bathymetry_source`, so `nothing`/`"auto"` choose by
 coverage and `"scotian_shelf"` names the shelf. `tier` selects the processing level the
 source is obtained at, and `force` re-fetches past a cache.
+
+`backend` selects the storage backend of a written artefact. When omitted it follows the
+destination extension; an explicit backend that contradicts the destination is an error
+rather than silently overriding it.
 
 `verbose` is a print switch only: it never decides what is fetched.
 
@@ -459,6 +715,9 @@ A directory is the usual case for a run: the run's inputs directory holds the pr
 this run read, each named for what it is. Without it the product is written under
 `inputs/` in the working directory, which is a scratch location and not a durable home --
 a caller that wants the product to outlive the process must name where it goes.
+
+A cached artefact is reused only when its recorded source and bounds answer this request;
+otherwise it is refetched and replaced.
 
 # Example
 ```julia
@@ -472,6 +731,7 @@ function bathymetry_dataset(; source = nothing,
                             lat_range::Tuple{Real, Real},
                             tier = nothing,
                             output_path::Union{Nothing, AbstractString} = nothing,
+                            backend = nothing,
                             force::Bool = false,
                             verbose::Bool = true,
                             kwargs...)
@@ -481,9 +741,8 @@ function bathymetry_dataset(; source = nothing,
 
     # Where the product goes. A directory holds the source's canonical artefact; a file
     # path is the caller's own and is used as given. The two sources write different
-    # kinds of artefact -- a NetCDF file and a Zarr group -- so they are never given the
-    # same path: a product written by one source must not be the path the other source
-    # writes to, which is how a run ends up failing on a store that is already there.
+    # kinds of artefact -- a NetCDF file and a Zarr group -- so their canonical names
+    # differ; a caller-provided path may be either, and its extension decides which.
     destination = if output_path === nothing
         joinpath("inputs", bathymetry_artefact(resolved))
     elseif isdir(output_path) || isempty(splitext(output_path)[2])
@@ -492,16 +751,37 @@ function bathymetry_dataset(; source = nothing,
     else
         String(output_path)
     end
+    dest_backend = _destination_backend(destination, backend)
+    request = _bathymetry_request_attrs(; source = resolved, lon_range = lon_range,
+                                        lat_range = lat_range)
+    lo_lon = request["bathymetry_lon_min"]
+    hi_lon = request["bathymetry_lon_max"]
+    lo_lat = request["bathymetry_lat_min"]
+    hi_lat = request["bathymetry_lat_max"]
 
-    # One artefact per (source, range, output_path). The cache is keyed by path, so a run
-    # that changed its source must not read the previous product's file back as if it were
-    # this one's: `force` is the escape, and a stale source is reported rather than used.
-    # The default destination carries no range, so it is never read back: it is written,
-    # not trusted.
-    if output_path !== nothing && !force && is_cached(destination)
-        verbose && println("Using existing bathymetry store: $(destination) " *
-                           "(source $(resolved))")
-        return load_dataset(destination)
+    # One artefact per (source, range, output_path). The path alone does not say which
+    # product or domain it holds, so a run that changed either must not read the old file
+    # back: the recorded request is checked first, and a mismatch is refetched.
+    cache_rejected = false
+    if !force && is_cached(destination)
+        cached = try
+            load_dataset(destination)
+        catch err
+            verbose && println("Cached bathymetry at $(destination) could not be read " *
+                               "($(first(split(sprint(showerror, err), '\n')))); refetching.")
+            nothing
+        end
+        if cached !== nothing && _request_attrs_match(cached, request)
+            verbose && println("Using cached bathymetry at $(destination) " *
+                               "($(_bathymetry_cache_summary(cached)))")
+            return cached
+        end
+        if cached !== nothing
+            cache_rejected = true
+            verbose && println("Cached bathymetry at $(destination) does not match " *
+                               "source $(resolved) for lon [$(lo_lon), $(hi_lon)], " *
+                               "lat [$(lo_lat), $(hi_lat)]; refetching.")
+        end
     end
 
     # The fetchers all require a real path, because they all download to a file before they
@@ -509,27 +789,32 @@ function bathymetry_dataset(; source = nothing,
     # a scratch destination here rather than passed down as `nothing` -- which every one of
     # them rejects with a TypeError, so the documented "nothing" path could never have run.
     mkpath(dirname(destination))
+    _remove_incompatible_destination(destination, dest_backend)
 
     ds = if resolved === :etopo
         # Store first: the cached relief tile is subset to the domain. If the store has no
         # covering tile, download via Tethys' ERDDAP choice (which caches to
         # `destination`). Either way the run's cached sea floor ends up at `destination`.
-        d = _etopo_from_store_tile(; lon_range = lon_range, lat_range = lat_range, verbose = verbose)
+        d = _etopo_from_store_tile(; lon_range = lon_range, lat_range = lat_range,
+                                   verbose = verbose)
         if d !== nothing
-            # The format follows the name, as it does everywhere else: `save_dataset` infers the
-            # backend from the extension. Forcing NetCDF here wrote a NetCDF *file* to a
-            # destination named `.zarr`, which the next reader opens as a directory.
-            save_dataset(destination, d; overwrite = true)
+            merge!(d.attrs, request)
+            save_dataset(destination, d; backend = dest_backend, overwrite = true)
             d
         else
             verbose && println("ETOPO: downloading via ERDDAP (store has no covering tile)...")
             fetch_erddap_bathymetry(; lon_range = lon_range, lat_range = lat_range,
-                                    output_path = destination, force = force, verbose = verbose)
+                                    output_path = destination, backend = dest_backend,
+                                    force = force || cache_rejected, verbose = verbose,
+                                    kwargs...)
         end
     elseif resolved === :nwa
-        fetch_nwa_bathymetry(; lon_range = lon_range, lat_range = lat_range,
-                             output_path = destination, verbose = verbose,
-                             force = force, kwargs...)
+        d = fetch_nwa_bathymetry(; lon_range = lon_range, lat_range = lat_range,
+                                 output_path = nothing, force = force,
+                                 verbose = verbose, kwargs...)
+        merge!(d.attrs, request)
+        save_dataset(destination, d; backend = dest_backend, overwrite = true)
+        d
     else
         declared = join(sort!(collect(keys(BATHYMETRY_SOURCES)); by = string), ", ")
         error("No fetcher is registered for bathymetry source $(resolved). " *
@@ -545,7 +830,7 @@ function bathymetry_dataset(; source = nothing,
 end
 
 """
-    bathymetry_field(; source::Symbol = :etopo, lon_range, lat_range, tier = nothing,
+    bathymetry_field(; source = :etopo, lon_range, lat_range, tier = nothing,
                      varname::AbstractString = "elevation", kwargs...) -> NamedTuple
 
 Bathymetry for a domain as plain arrays, by named source: `(elevation, lon, lat)`.

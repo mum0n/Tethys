@@ -6,12 +6,12 @@
 #  and projects (TethysFlow, TethysDrift, TethysPath, TethysBio, TethysBayes,
 #  TethysPop).
 #
-#  Resolved relative to the Tethys package root.
+#  Resolved relative to the TethysClimateData package root.
 # ==============================================================================
 
 [storage]
-# Central lakehouse registry root:
+# Central lakehouse registry root (the raw/discretized/modelled tiers live under it):
 store_root = "../lakehouse/Tethys"
 
-# Verify downloaded dataset SHA-256 against manifest checksums
+# Verify a downloaded dataset's SHA-256 when the manifest records one (none do today)
 verify_checksum = true

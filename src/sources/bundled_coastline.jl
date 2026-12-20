@@ -9,6 +9,14 @@ Earth, and `point_in_polygon` needs a ring. They are shipped rather than fetched
 run can still reject land; a run that needs a real shoreline fetches one through
 `fetch_natural_earth_coastline` and uses that instead.
 
+They are coarse, hand-drawn outlines rather than survey geometry: each ring has between 5
+and 33 vertices, so consecutive vertices are commonly tens of kilometres apart and features
+narrower than that spacing -- inlets, small islands, narrow channels -- are absent. Their
+positional accuracy is therefore limited by that vertex spacing, not by the projection or
+the point-in-polygon test. They are appropriate for a shelf-scale offline land test, where
+the question is whether a point is plainly on land; they are not appropriate for shoreline
+distance, polygon area, buffering, or any use where a kilometre of positional error matters.
+
 These rings are the region this project models, so the name says so. The general land test in
 `Tethys` takes whatever rings it is given and applies no default: deciding that a Scotian
 Shelf run should fall back to these rings is the regional application's decision, and the

@@ -273,7 +273,8 @@ function assimilate_regional_cube(config::RegionalCubeConfig; verbose::Bool = tr
     # 1. Establish coordinate grids. The cube owns these, so every source is gridded onto
     # them rather than choosing a resolution of its own. See `_cube_horizontal_grid`.
     lon_coords, lat_coords = _cube_horizontal_grid(config)
-    
+    depth_coords = Float64.(config.depth_levels)
+
     n_lon = length(lon_coords)
     n_lat = length(lat_coords)
     n_depth = length(depth_coords)
@@ -357,7 +358,7 @@ function assimilate_regional_cube(config::RegionalCubeConfig; verbose::Bool = tr
             # rather than aborting the whole cube for one unreachable product.
             try
                 path = fetch_input(key, dirname(config.output_path);
-                                   target_lon = lon_coords, target_lat = lat_coords)
+                                   lon_range = config.lon_range, lat_range = config.lat_range)
             catch err
                 for v in variables
                     provenance[string(v)] =
@@ -367,7 +368,7 @@ function assimilate_regional_cube(config::RegionalCubeConfig; verbose::Bool = tr
             end
         else
             path = fetch_input(key, dirname(config.output_path);
-                               target_lon = lon_coords, target_lat = lat_coords)
+                               lon_range = config.lon_range, lat_range = config.lat_range)
         end
         ds = load_dataset(path)
         ds = slice_dataset_bbox(ds; lon_range = config.lon_range, lat_range = config.lat_range)
@@ -397,7 +398,7 @@ function assimilate_regional_cube(config::RegionalCubeConfig; verbose::Bool = tr
         end
     end
 
-    write_storage_variable!(storage, "_provenance", provenance)
+    write_data(storage, "_provenance", provenance)
 
     close_tethys_storage(storage)
     verbose && println("Assimilation completed successfully: $(config.output_path)")

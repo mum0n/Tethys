@@ -47,32 +47,37 @@ One physical input, described well enough to fetch it again and to prove which v
 - `kind::Symbol`: One of `:gridded`, `:station`, or `:analytic`. `:analytic` means the input is
   generated rather than downloaded, and therefore has no provenance beyond its parameters.
 - `keyless::Bool`: `true` when the primary source needs no account, token, or licence click.
-  Every input in this project is keyless by design; a `false` here is a defect, not a policy.
-- `primary::String`: URL or DOI of the source to use.
+  This describes network access, not the data being free: `false` means the source needs
+  credentials (Copernicus Marine, for instance), while locally shipped data are `true` and
+  are labelled `local` rather than `keyless` by `data_summary`.
+- `primary::String`: URL, DOI, or local path of the source to use.
 - `alternatives::Vector{String}`: Other acceptable sources, most preferred first. Each entry
   states its access requirement, because "open" and "reachable from here" are different claims.
-- `cache::String`: Path under `inputs/` where the downloaded artefact is kept.
+- `cache::String`: Path template under the central store (`<store>`) where the artefact is
+  kept. `<output_dir>` and `<mm>` (the zero-padded month) are also substituted.
 - `license::String`: Licence or access terms, quoted where known.
 - `notes::String`: Anything a reader would otherwise have to discover the hard way.
+- `tier::Symbol`: Processing level, one of `:raw`, `:discretized`, `:modelled`.
+- `sha256::Union{Nothing, String}`: Expected SHA-256 of the artefact from `primary`, or
+  `nothing` when no digest is recorded.
 """
 struct DataSource
     key::Symbol
     title::String
-    kind::Symbol                  # :gridded | :vector | :analytic
+    kind::Symbol                  # :gridded | :station | :analytic
     keyless::Bool
     primary::String
     alternatives::Vector{String}
-    cache::String                 # path template; <output_dir> and <mm> are substituted
+    cache::String                 # path template; <store>, <output_dir>, <mm> substituted
     license::String
     notes::String
-    tier::Symbol
-    products::Dict{String, String}
-    fetch::Union{Function, Nothing}
+    tier::Symbol                  # :raw | :discretized | :modelled
+    sha256::Union{Nothing, String}
 end
 
 """
     DataSource(key, title, kind, keyless, primary, alternatives, cache, license, notes;
-               tier = :discretized, products = Dict{String,String}(), fetch = nothing)
+               tier = :discretized, sha256 = nothing)
 
 Construct a `DataSource` from its core descriptive fields. The optional keyword arguments
 carry provenance-of-origin metadata that most sources do not need to set explicitly:
@@ -81,18 +86,19 @@ carry provenance-of-origin metadata that most sources do not need to set explici
   QC'd, gridded from measurements), or `:modelled` (from a reanalysis or model). This is a
   property of the source, not the variable derived from it, so it belongs here rather than
   in a config.
-- `products` — maps each product name within an arbitrary source to variable names, so a
-  manifest entry can specify where individual variables come from.
-- `fetch` — an optional custom fetcher, overriding the default download from `primary`.
+- `sha256` — expected SHA-256 hex digest of the artefact fetched from `primary`, or
+  `nothing` when no digest is recorded. Only the plain URL download path verifies it, by
+  passing it to `download_to_path(...; expected_sha256 = sha256)` unless
+  `[storage] verify_checksum` is `false`. Fetchers that build a product themselves do not
+  verify it. No source records a digest today, so nothing is verified by default.
 """
 function DataSource(key::Symbol, title::String, kind::Symbol, keyless::Bool,
                     primary::String, alternatives::Vector{String}, cache::String,
                     license::String, notes::String;
                     tier::Symbol = :discretized,
-                    products::Dict{String, String} = Dict{String, String}(),
-                    fetch::Union{Function, Nothing} = nothing)
+                    sha256::Union{Nothing, String} = nothing)
     return DataSource(key, title, kind, keyless, primary, alternatives, cache, license,
-                      notes, tier, products, fetch)
+                      notes, tier, sha256)
 end
 
 # Export the types and functions
@@ -101,16 +107,16 @@ export DATA_SOURCES, DataSource, fetch_input, input_dir, file_digest, data_prove
        buildable_sources, resolved_cache_path, tier_path
 
 """
-    resolved_cache_path(key::Symbol, output_dir::AbstractString) -> String
+    resolved_cache_path(key::Symbol, output_dir::AbstractString; month::Integer = 0) -> String
 
 The cache path `fetch_input` will look at for `key`, with every template token expanded:
 `<store>` becomes the central registry (`store_root()`), `<output_dir>` the caller's directory,
-and `<mm>` the zero-padded month.
+and `<mm>` the zero-padded month (`00` for the annual mean, `01`..`12` for a specific month).
 
 The manifest's cache templates carry the medallion tier explicitly (`<store>/raw/…`,
 `<store>/discretized/…`, `<store>/modelled/…`), so this path *is* the medallion path: ingestion
 writes where a reader looks, and there is no second function to keep in step. That was not
-always so — the templates used to name a top-level `<store>/<<key>>/` directory, the tiers
+always so — the templates used to name a top-level `<store>/<key>/` directory, the tiers
 described where products *should* be instead of where they were, and the store accumulated an
 `ingested/` tier and a `modelled/` tier that did not exist.
 
@@ -118,31 +124,39 @@ Sources that share one product have separate entries with the same tier director
 `:atmosphere` and `:surface_winds` both point at `modelled/era5.zarr`, because ERA5 serves
 both variables and a copy per source would be two copies of one archive.
 """
-function resolved_cache_path(key::Symbol, output_dir::AbstractString)::String
-    return resolved_cache_path(data_source(key), output_dir)
+function resolved_cache_path(key::Symbol, output_dir::AbstractString;
+                             month::Integer = 0)::String
+    return resolved_cache_path(data_source(key), output_dir; month = month)
 end
 
 """
-    resolved_cache_path(d::DataSource, output_dir::AbstractString) -> String
+    resolved_cache_path(d::DataSource, output_dir::AbstractString; month::Integer = 0) -> String
 
 The `DataSource` form, for a caller holding a source that is not in the declared registry
 (an overlay passed to `data_provenance`, say).
 """
-function resolved_cache_path(d::DataSource, output_dir::AbstractString)::String
+function resolved_cache_path(d::DataSource, output_dir::AbstractString;
+                             month::Integer = 0)::String
+    0 <= month <= 12 || throw(ArgumentError(
+        "month must be 0 (annual mean) or 1..12, got $(month)"))
+    mm = lpad(string(month), 2, '0')
     return replace(replace(replace(d.cache, "<output_dir>" => output_dir),
-                           "<store>" => store_root()), "<mm>" => "00")
+                           "<store>" => store_root()), "<mm>" => mm)
 end
 
 """
     tier_path(key::Symbol; ext::Union{Nothing, AbstractString} = nothing) -> String
 
-Where a source's assimilated product lives **under the medallion scheme**:
+A medallion view of where a source's assimilated product lives:
 `<store>/<tier>/<key>.<ext>`, with the tier from the source's declared processing level.
 
-This is now where products actually are. `resolved_cache_path` returns this path, so ingestion
-writes it and readers read it from the same function — the two views the audit found disagreeing
-for 12 of 12 sources are now one. The store no longer has a top level holding `<source>/`
-directories, an `ingested/` tier nothing documents, or a `modelled/` tier that did not exist.
+`resolved_cache_path` is the canonical location, not this function: it expands the manifest's
+own cache template, which carries the tier directory and the product's real name (for example
+`discretized/woa23_temperature_00_0.25deg.zarr`). `tier_path` keeps the older, stable
+`<key>.<ext>` naming for callers that want a path derived from the source key alone. The two
+agree on the tier directory; they need not agree on the file name. The store no longer has a
+top level holding `<source>/` directories, an `ingested/` tier nothing documents, or a
+`modelled/` tier that did not exist.
 
 Three tiers, and each is a directory the scheme owns:
 
@@ -228,14 +242,29 @@ function available_data()
 end
 
 """
+    _local_source(primary::AbstractString) -> Bool
+
+Whether a primary source is shipped locally rather than reached over the network: a
+`biodata/` path, or an existing local path with no URL scheme.
+"""
+function _local_source(primary::AbstractString)::Bool
+    p = strip(primary)
+    startswith(p, "biodata/") && return true
+    occursin("://", p) && return false
+    candidate = strip(first(split(p, ',')))
+    return ispath(candidate)
+end
+
+"""
     data_summary(io::IO = stdout; show_alternatives::Bool = false)
 
 Print a compact table of every declared source, grouped by tier, with an access-to-get-it
 marker. `show_alternatives = true` also lists each source's fallbacks.
 
-Access is stated as `keyless` (nothing needed but a connection), `needs account` (free but
-requires `~/.copernicusmarine/credentials`), or `local` (shipped with Tethys), so a
-reader can tell at a glance which sources will work on a fresh checkout.
+Access is stated as `local` (shipped with the package or already on disk), `keyless`
+(network access with no account or token), or `needs account` (free registration but
+credentials required, e.g. `~/.copernicusmarine/credentials`), so a reader can tell at a
+glance which sources will work on a fresh checkout.
 """
 function data_summary(io::IO = stdout; show_alternatives::Bool = false)
     rows = available_data()
@@ -249,7 +278,7 @@ function data_summary(io::IO = stdout; show_alternatives::Bool = false)
         end
         access = if !buildable(r.key)
             "UNBUILDABLE"
-        elseif startswith(r.primary, "Tethys tier-1")
+        elseif _local_source(r.primary)
             "local"
         elseif r.keyless
             "keyless"
@@ -266,7 +295,8 @@ function data_summary(io::IO = stdout; show_alternatives::Bool = false)
     end
     n_unbuildable = count(r -> !buildable(r.key), rows)
     println(io, "\n", repeat("-", 78))
-    println(io, "Access: `local` (shipped), `keyless` (no account), " *
+    println(io, "Access: `local` (shipped or already on disk), " *
+                "`keyless` (network, no account), " *
                 "`needs account` (free registration, credentials file), " *
                 "`UNBUILDABLE` (declared but no fetcher - cannot be requested yet)")
     n_unbuildable > 0 && println(io, "Unbuildable: $(n_unbuildable) of $(length(rows))")
@@ -275,16 +305,17 @@ end
 
 """
     fetch_input(key::Symbol, output_dir::AbstractString; tier = nothing,
-                force::Bool = false, strict::Bool = true, kwargs...) -> String
+                force::Bool = false, strict::Bool = true, month::Integer = 0,
+                kwargs...) -> String
 
-Ensure the input `key` is present in its cache location — the central store for a source
-that declares one, and this run's inputs directory for one that does not — at the requested
-`tier`, and return the path to the cached artefact.
+Ensure the input `key` is present in its cache location at the requested `tier`, and
+return the resolved cache path (the path to the cached artefact, not whatever a fetcher
+happens to return).
 
 This is the single dispatch point for "what data do we need" -> "how do we get it",
 tier by tier:
 
-- **`:raw`** - the measured data as delivered, in optimal storage (`lakehouse/Tethys/raw/`).
+- **`:raw`** - the measured data as delivered, in optimal storage (`<store>/raw/`).
 - **`:discretized`** - filtered, quality-controlled, and binned onto a resolution chosen
   per dataset. This is where observation noise becomes a grid, and the resolution is a
   property of the data, not of the request.
@@ -303,23 +334,33 @@ Omitted, `tier` is the source's own declared level — `:raw` for `:bottom_tempe
 `:discretized` for `:woa23` and the measured-gap products, `:modelled` for the reanalyses and
 the tidal solution. `buildable_sources()` lists what can actually be built.
 
+`month` selects the month-specific product, `0` (the default) being the annual mean; it
+fills the `<mm>` token in the cache template and is forwarded to fetchers that accept it
+(the WOA23 reader). Other fetchers reject it rather than ignoring it.
+
 `force = true` re-fetches. An unavailable source is an error naming every alternative,
-never a silent substitution; `strict = false` lets an individual fetcher choose a
-labelled fallback. The cache check uses `is_cached`, so a Zarr store - a directory -
+never a silent substitution. `strict = false` is forwarded to fetchers that accept it
+(currently only the WOA23 adapter): on a failed download the WOA23 reader warns and falls
+back to a physical constant or modelled closure, but the fallback is not tagged in the
+interpolator it returns. The cache check uses `is_cached`, so a Zarr store - a directory -
 counts as already present.
 
-A level nothing can produce is reported as what it currently is — a plain download of the
-`primary`, not an error — because that is what an empty `MODELLERS` table means. A key in
-neither table fails here, at the call, rather than surfacing later; `buildable(key, tier)`
-asks the same question up front.
+When a source records a `sha256`, the plain URL download path passes it to
+`download_to_path` as `expected_sha256` (unless `[storage] verify_checksum` is `false`)
+and a mismatching body is refused. No source records a digest today, so downloads are
+currently unverified.
+
+A key in neither FETCHERS nor MODELLERS fails here, at the call, rather than surfacing
+later; `buildable(key, tier)` asks the same question up front.
 """
 function fetch_input(key::Symbol, output_dir::AbstractString; tier = nothing,
-                     force::Bool = false, strict::Bool = true, kwargs...)
+                     force::Bool = false, strict::Bool = true,
+                     month::Integer = 0, kwargs...)
     d = data_source(key)
-    tier = tier === nothing ? d.tier : Symbol(tier)
+    requested_tier = tier === nothing ? d.tier : Symbol(tier)
 
-    if !buildable(key, tier = tier)
-        error("Source $(repr(key)) at tier $(repr(tier)) cannot be built. " *
+    if !buildable(key, tier = requested_tier)
+        error("Source $(repr(key)) at tier $(repr(requested_tier)) cannot be built. " *
               "Declared fetchers for $(repr(key)): " *
               "$(join(string.(_buildable_tiers(key)), ", ")). " *
               "Either build this tier (add an entry to FETCHERS or MODELLERS in " *
@@ -331,8 +372,8 @@ function fetch_input(key::Symbol, output_dir::AbstractString; tier = nothing,
 
     # `<store>` is the central, user-configurable registry (store_root()); `<output_dir>`
     # survives only for a template that still names it. Substituting `<store>` is what puts
-    # every assimilated source under projects/lakehouse/Tethys/<source>, shared across runs.
-    target = resolved_cache_path(key, output_dir)
+    # every assimilated source under the medallion tree, shared across runs.
+    target = resolved_cache_path(key, output_dir; month = month)
     if !force && is_cached(target) && _tier_matches_cache(target, d)
         return target
     end
@@ -352,15 +393,17 @@ function fetch_input(key::Symbol, output_dir::AbstractString; tier = nothing,
     # it is the one that knows how to build this source. MODELLERS is consulted only for a
     # key no fetcher knows, which is what an empty table means.
     fetcher = get(FETCHERS, key, nothing)
-    if isnothing(fetcher) && tier === :modelled
+    if isnothing(fetcher) && requested_tier === :modelled
         fetcher = get(MODELLERS, key, nothing)
     end
     fetcher === nothing && return _fetch_input_by_url(d, target)
     # Every fetcher writes into the central store. Most take `output_path` (the resolved
-    # `target`); `fetch_woa23` takes `output_dir` and names the file itself, so it is handed
-    # `store_root()` rather than the caller's per-run directory.
-    return fetcher(target; output_dir = store_root(), force = force, strict = strict,
-                   kwargs...)
+    # `target`); `fetch_woa23` takes a directory and names its stores itself, so its adapter
+    # derives that directory from `target` (`dirname(target)`, the tier directory).
+    month_kwargs = month == 0 ? (;) : (; month = Int(month))
+    fetcher(target; output_dir = store_root(), force = force, strict = strict,
+            month_kwargs..., kwargs...)
+    return target
 end
 
 """
@@ -392,8 +435,11 @@ _fetcher_erddap_bathymetry(path; output_dir, force, strict = true, kwargs...) =
 _fetcher_open_meteo_winds(path; output_dir, force, strict = true, kwargs...) =
     fetch_open_meteo_winds(; output_path = path, force = force, kwargs...)
 
-_fetcher_woa23(path; output_dir, force, strict = true, kwargs...) =
-    fetch_woa23(; output_dir = output_dir, force = force, strict = strict, kwargs...)
+function _fetcher_woa23(path; output_dir, force, strict = true, kwargs...)
+    dir = dirname(path)
+    return fetch_woa23(; output_dir = isempty(dir) ? output_dir : dir,
+                       force = force, strict = strict, kwargs...)
+end
 
 _fetcher_natural_earth_coastline(path; output_dir, force, strict = true, kwargs...) =
     fetch_natural_earth_coastline(; output_path = path, force = force, kwargs...)
@@ -464,13 +510,12 @@ How a source that lives only as model output is produced: `source key => modelle
 A *fetcher* obtains data someone else measured or published. A *modeller* produces output
 that did not exist before: a reanalysis down-sampled to a shelf grid, a tidal solution
 interpolated onto sites, a boundary sponge buffer. Both have the same
-`(path; output_dir, force, strict, kwargs...)` shape, so `fetch_input` dispatches on tier
-without special-casing either.
+`(path; output_dir, force, strict, kwargs...)` shape.
 
-Empty by design: a declared source with no entry here cannot be built at `:modelled`, and
-`buildable(key)`/`available_data()` report that rather than pretending otherwise. Add
-entries as reanalysis access is implemented - `glorys`, `tides` and `lateral_boundary` are
-the intended first three.
+Empty today. It is consulted only at `:modelled` for a key no fetcher knows, so `glorys`,
+`tides` and `lateral_boundary` are buildable through `FETCHERS` without an entry here. A source that
+exists only as model output would be listed here; `available_data()` and
+`buildable(key)` report which sources have a builder rather than pretending all do.
 """
 const MODELLERS = Dict{Symbol, Function}()
 
@@ -479,29 +524,49 @@ const MODELLERS = Dict{Symbol, Function}()
 
 Whether `key` can be produced at `tier`. `tier = nothing` asks about its declared tier.
 
-A source is buildable when a fetcher (raw or discretized) or a modeller (modelled) exists
-for it. This is the question a config validator should ask *before* selecting a source,
-so that naming an unbuildable one fails at load time rather than at fetch time - which is
-how `glorys` and `tides` silently became unbuildable promises in the first place.
+A source is buildable when a fetcher exists for it (a fetcher builds its source at any
+requested tier), or when it is requested at `:modelled` and a modeller exists. This is the
+question a config validator should ask *before* selecting a source, so that naming an
+unbuildable one fails at load time rather than at fetch time - which is how `glorys` and
+`tides` silently became unbuildable promises in the first place.
 """
 function buildable(key::Symbol; tier = nothing)
     d = get(DATA_SOURCES, key, nothing)
     d === nothing && return false
-    tier = tier === nothing ? d.tier : Symbol(tier)
-    return key in keys(FETCHERS) || key in keys(MODELLERS)
+    haskey(FETCHERS, key) && return true
+    requested = tier === nothing ? d.tier : Symbol(tier)
+    return requested === :modelled && haskey(MODELLERS, key)
 end
 
 """
     _buildable_tiers(key::Symbol) -> Vector{Symbol}
 
-The tiers at which `key` can currently be produced. Empty when neither table has an
-entry, which is the state that used to be invisible.
+The tiers at which `key` can currently be produced. A fetcher builds its source at any
+tier, so it lists all three; a modeller adds `:modelled`. Empty when neither table has
+an entry, which is the state that used to be invisible.
 """
 function _buildable_tiers(key::Symbol)
     tiers = Symbol[]
-    haskey(FETCHERS, key) && push!(tiers, :raw, :discretized)
+    haskey(FETCHERS, key) && push!(tiers, :raw, :discretized, :modelled)
     haskey(MODELLERS, key) && push!(tiers, :modelled)
     return unique!(tiers)
+end
+
+const _MEDALLION_TIERS = (:raw, :discretized, :modelled)
+
+"""
+    _cache_tier(target::AbstractString) -> Union{Nothing, Symbol}
+
+The medallion tier directory of `target`, read as the first path segment below
+`store_root()`, or `nothing` when `target` is outside the store (a tier-free template).
+"""
+function _cache_tier(target::AbstractString)::Union{Nothing, Symbol}
+    root = splitpath(normpath(store_root()))
+    path = splitpath(normpath(target))
+    length(path) > length(root) || return nothing
+    path[1:length(root)] == root || return nothing
+    tier = Symbol(path[length(root) + 1])
+    return tier in _MEDALLION_TIERS ? tier : nothing
 end
 
 """
@@ -509,28 +574,50 @@ end
 
 Whether an existing cache file is the tier that was asked for.
 
-The cache path is `tier`-specific in the manifest (`cache`), so a same-path cache from a
-different processing level would be returned for the wrong request. A source whose cache
-name encodes the tier (`woa23_temperature`, `glorys`) needs no check; one shared between
-tiers does, and that is the case to fix by declaring separate cache paths.
+The resolved path's tier directory (the first segment below `store_root()`) must equal the
+source's declared `tier`. A cache template that does not live under the store has no tier
+directory and is treated as tier-free, so it matches any declared tier. This catches a
+manifest whose cache template and declared tier disagree, which would otherwise return a
+cache from the wrong processing level for the request.
 """
-_tier_matches_cache(target::AbstractString, d::DataSource) = true
+function _tier_matches_cache(target::AbstractString, d::DataSource)::Bool
+    cached = _cache_tier(target)
+    return cached === nothing || cached === d.tier
+end
 
 """
     buildable_sources() -> Vector{Symbol}
 
 Every declared source that can currently be built, sorted by name. Pair with
-`available_data()` to show what a config can ask for versus what is once askable.
+`available_data()` to show what a config can ask for versus what is actually askable.
 """
 function buildable_sources()
     return sort!(collect(k for k in keys(DATA_SOURCES) if buildable(k)); by = string)
 end
 
 """
+    _expected_digest(d::DataSource) -> Union{Nothing, String}
+
+The digest to verify for `d`: its recorded `sha256`, unless `[storage] verify_checksum`
+is `false`. Returns `nothing` when no digest is recorded or verification is disabled.
+"""
+function _expected_digest(d::DataSource)::Union{Nothing, String}
+    d.sha256 === nothing && return nothing
+    parent = parentmodule(@__MODULE__)
+    if isfile(parent.storage_file_path()) &&
+       !parent.storage_option("verify_checksum", true)
+        return nothing
+    end
+    return d.sha256
+end
+
+"""
     _fetch_input_by_url(d::DataSource, target::AbstractString) -> String
 
 Download a source that is a single URL and nothing else: a `.part` scratch file, progress
-reporting, and an error that names every alternative when it fails.
+reporting, and an error that names every alternative when it fails. When `d.sha256` is
+recorded (and `verify_checksum` is not disabled) it is passed as `expected_sha256`, so a
+corrupt or substituted body is refused; with no digest nothing is verified.
 """
 function _fetch_input_by_url(d::DataSource, target::AbstractString)
     startswith(d.primary, "http") || error(
@@ -538,8 +625,12 @@ function _fetch_input_by_url(d::DataSource, target::AbstractString)
         "$(repr(d.primary))). Obtain it manually and place it at $(target). " *
         "Alternatives:\n  " * join(d.alternatives, "\n  "))
 
+    expected = _expected_digest(d)
+    digest_kwargs = expected === nothing ? (;) : (; expected_sha256 = expected)
     try
-        return parentmodule(@__MODULE__).download_to_path(d.primary, target; verbose = true)
+        return parentmodule(@__MODULE__).download_to_path(d.primary, target;
+                                                          verbose = true,
+                                                          digest_kwargs...)
     catch err
         error("Could not download $(d.key):\n  $(d.primary)\n$(sprint(showerror, err))\n" *
               "Alternatives, and their access requirements:\n  " *
@@ -551,12 +642,13 @@ end
 """
     input_dir(output_dir) -> String
 
-The container directory for this run's downloaded inputs, `<output_dir>/inputs`.
+The per-run container directory for downloaded inputs, `<output_dir>/inputs`.
 
-Inputs are deliberately **not** shared in a top-level `inputs/` directory. Scenarios and
-subprojects are self-contained: a run keeps its bathymetry, winds, hydrography,
-ocean boundary and tidal solution beside its own outputs under `work/run/`, alongside its
-`resolved_config.toml` and `data_provenance.json`.
+This is not where the manifest's products live: every cache template resolves under the
+central store (`<store>/<tier>/...`), so bathymetry, winds, hydrography, ocean boundary and
+tidal products are shared across runs rather than copied into each one. The function is
+kept for callers that still stage inputs beside a run's `resolved_config.toml` and
+`data_provenance.json`.
 """
 input_dir(output_dir::AbstractString) = joinpath(output_dir, "inputs")
 
@@ -584,6 +676,7 @@ end
         output_dir::AbstractString;
         config_path::AbstractString = "",
         data_sources::Union{Nothing, AbstractDict{Symbol, DataSource}} = nothing,
+        month::Integer = 0,
         extra::AbstractDict = Dict{String, Any}(),
     ) -> String
 
@@ -591,7 +684,10 @@ Write `data_provenance.json` into `output_dir`, recording every declared input w
 file that backs it, and return the path.
 
 For each data source the record carries the source, the cache path, whether the cached file is
-present, its size in bytes, and its SHA-256.
+present, its size in bytes, and its SHA-256. Files are hashed with `file_digest`; directories
+(Zarr stores) with `compute_lakehouse_checksum`, the schema-tagged aggregate that sorts
+entries and normalizes path separators. `month` fills the `<mm>` token of month-specific
+cache templates, as in `fetch_input`.
 
 This is deliberately a *separate* file from `resolved_config.toml`. The resolved config records
 what was *asked for*; this records what was *actually read*. When a run degrades, or a cached
@@ -605,6 +701,7 @@ function data_provenance(
     output_dir::AbstractString;
     config_path::AbstractString = "",
     data_sources::Union{Nothing, AbstractDict{Symbol, DataSource}} = nothing,
+    month::Integer = 0,
     extra::AbstractDict = Dict{String, Any}(),
 )
     isdir(output_dir) || mkpath(output_dir)
@@ -614,7 +711,7 @@ function data_provenance(
 
     for key in sort!(collect(keys(sources)); by = string)
         d = sources[key]
-        rel = resolved_cache_path(d, output_dir)
+        rel = resolved_cache_path(d, output_dir; month = month)
         present = isdir(rel) || isfile(rel)
         size_bytes = 0
         if isfile(rel)
@@ -624,6 +721,13 @@ function data_provenance(
                 size_bytes += filesize(joinpath(root, f))
             end
         end
+        digest = if isfile(rel)
+            file_digest(rel)
+        elseif isdir(rel)
+            parentmodule(@__MODULE__).compute_lakehouse_checksum(rel)
+        else
+            ""
+        end
         inputs[string(d.key)] = Dict{String, Any}(
             "title" => d.title,
             "kind" => string(d.kind),
@@ -632,7 +736,7 @@ function data_provenance(
             "cache" => replace(rel, '\\' => '/'),
             "present" => present,
             "bytes" => size_bytes,
-            "sha256" => isfile(rel) ? file_digest(rel) : "",
+            "sha256" => digest,
             "license" => d.license,
         )
     end
@@ -706,7 +810,7 @@ const DATA_SOURCES = Dict{Symbol, DataSource}(
             "GEBCO via NCEI: https://www.ncei.noaa.gov/products/global-relief-model (keyless, coarser)",
             "No fallback is applied. An unavailable dataset aborts the run; see :bathymetry notes.",
         ],
-        "<store>/discretized/bathymetry.nc",
+        "<store>/discretized/bathymetry.zarr",
         "Public domain (NOAA)",
         "Configured by [data] bathy_source. The dataset id 'etopo2022' resolves to " *
         "ETOPO_2022_v1_15s.nc. Set it to 'synthetic' to generate an analytical shelf " *
@@ -726,7 +830,7 @@ const DATA_SOURCES = Dict{Symbol, DataSource}(
             "Provides temperature, salinity, u, v, sea surface height, MLD",
             "1/12° horizontal, 50 vertical levels, 3-hourly to daily output",
         ],
-        "<store>/modelled/glorys.zarr",
+        "<store>/modelled/glorys.nc",
         "Copernicus Marine Service - GLOBAL_MULTIYEAR_PHY_001_030",
         "Requires ~/.copernicusmarine/credentials; free registration at marine.copernicus.eu",
         tier = :modelled,
@@ -753,11 +857,13 @@ const DATA_SOURCES = Dict{Symbol, DataSource}(
             "TethysFlow and TethysDrift configure this: GLORYS for `ocean_boundary_source` " *
             "because it carries currents, WOA23 for the initial condition.",
         ],
-        "<store>/discretized/hydrography_temperature_<mm>.zarr",
+        "<store>/discretized/woa23_temperature_<mm>_0.25deg.zarr",
         "Public domain (NOAA)",
-        "Configured by [data] hydrography_source. The 1.00 degree monthly files are used and " *
-        "regridded onto the model grid; the 0.25 degree product is a large download for the " *
-        "same climatology."
+        "Configured by [data] hydrography_source. The WOA23 reader tries the 0.25 degree A5B4 " *
+        "monthly product first and falls back to the 1.00 degree file, then regrids onto the " *
+        "model grid. Salinity is a sibling store (`woa23_salinity_<mm>_0.25deg.zarr`) and " *
+        "oxygen a third; oxygen is published only at 1.00 and 5.00 degree. `<mm>` is 00 for " *
+        "the annual mean and 01..12 for a month, selected with `fetch_input(...; month = n)`."
 
     ),
 
@@ -769,22 +875,23 @@ const DATA_SOURCES = Dict{Symbol, DataSource}(
         [
             "World Ocean Atlas 2023 dissolved oxygen, NOAA NCEI. Keyless, public domain, and " *
             "the same collection and OPeNDAP endpoints already used for temperature and " *
-            "salinity, so no new access route is needed. The 1x1 degree annual climatology " *
-            "is small enough to fetch in full.",
-            "WOA23 at its native 0.25 degree grid is available from the same directory when " *
-            "the 1 degree climatology is too coarse for the domain.",
+            "salinity, so no new access route is needed.",
+            "The temperature and salinity reader tries the native 0.25 degree A5B4 product " *
+            "first; oxygen itself is published only at 1.00 and 5.00 degree, so its subset " *
+            "window is built on the 1.00 degree grid.",
         ],
-        "<store>/discretized/woa23_oxygen_<mm>_0.25deg.nc",
+        "<store>/discretized/woa23_oxygen_<mm>_0.25deg.zarr",
         "Public domain (NOAA).",
-        "Fetched by `fetch_woa23_hydrography(..., include_o2 = true)`, the same reader as " *
-        "temperature and salinity, since it is the same NOAA NCEI collection and depth " *
-        "axis. Two things the reader documents and that are easy to get wrong: dissolved " *
-        "oxygen is published only at 1.00 and 5.00 degree, under `oxygen/netcdf/all/` " *
-        "with an `all_` filename prefix, so the temperature URLs do not work for it; and " *
-        "the OPeNDAP endpoint is tried first but NCEI's THREDDS was returning 503 " *
-        "throughout 2026-09-27, with whole-file static URLs as the reliable fallback. " *
-        "The file carries `o_an` in ml/L, the unit WOA23 reports; no conversion to " *
-        "umol/kg is applied. Read when [hydrodynamics] enable_oxygen is true."
+        "Fetched by `fetch_woa23(..., include_o2 = true)`, the same reader as temperature " *
+        "and salinity, since it is the same NOAA NCEI collection and depth axis. Two things " *
+        "the reader documents and that are easy to get wrong: dissolved oxygen is published " *
+        "only at 1.00 and 5.00 degree, under `oxygen/netcdf/all/` with an `all_` filename " *
+        "prefix, so the temperature URLs do not work for it; and the OPeNDAP endpoint is " *
+        "tried first but NCEI's THREDDS was returning 503 throughout 2026-09-27, with " *
+        "whole-file static URLs as the reliable fallback. The store name carries the " *
+        "family's `0.25deg` suffix even though the oxygen data are 1.00 degree. The file " *
+        "carries `o_an` in ml/L, the unit WOA23 reports; no conversion to umol/kg is " *
+        "applied. Read when [hydrodynamics] enable_oxygen is true."
 
     ),
 
@@ -796,7 +903,7 @@ const DATA_SOURCES = Dict{Symbol, DataSource}(
         [
             "ERA5 from the Copernicus Climate Data Store: https://cds.climate.copernicus.eu (keyless for the public ERA5 subset).",
             "Global Wind Atlas: https://globalwindatlas.info (keyless, climatological only).",
-            "The SAME physical product `:atmosphere` carries. That entry describes the whole surface state -- stress plus air temperature, pressure, humidity, cloud and shortwave -- while this one names the winds alone, because that is what `[data] wind_source` and `[atmosphere] forcing` select and what `lakehouse/Tethys/era5.zarr` holds. Two keys, one dataset: the registry is keyed by what a run can ask for, not by how many files exist.",
+            "The SAME physical product `:atmosphere` carries. That entry describes the whole surface state -- stress plus air temperature, pressure, humidity, cloud and shortwave -- while this one names the winds alone, because that is what `[data] wind_source` and `[atmosphere] forcing` select and what the `<store>/modelled/era5.zarr` store holds. Two keys, one dataset: the registry is keyed by what a run can ask for, not by how many files exist.",
         ],
         "<store>/modelled/era5.zarr",
         "Public domain (Copernicus ERA5 / Open-Meteo).",
@@ -850,9 +957,9 @@ const DATA_SOURCES = Dict{Symbol, DataSource}(
         "<store>/modelled/lateral_boundary.nc",
         "Copernicus Marine Service - GLOBAL_MULTIYEAR_PHY_001_030."
         ,
-        "Fetched by `fetch_copernicus_physics_subset` through `_fetcher_copernicus_physics`. " *
-        "The cache path says glorys_boundary.nc because that is what is actually fetched; the " *
-        "name hycom_boundary.nc that was here before described a product no code requests. " *
+        "Fetched by `fetch_copernicus_physics_subset` through `_fetcher_copernicus_physics`, " *
+        "which writes the Copernicus NetCDF subset to this cache path. The earlier names " *
+        "glorys_boundary.nc and hycom_boundary.nc described paths no code here uses. " *
         "Configured by [boundaries] ocean_boundary_source; the sponge is only active when " *
         "`lateral_boundary_relaxation` is true or open boundary conditions are supplied, and " *
         "otherwise the domain edges relax toward the configured constants."
@@ -873,10 +980,11 @@ const DATA_SOURCES = Dict{Symbol, DataSource}(
         ],
         "<store>/discretized/coastline.parquet",
         "Public domain (Natural Earth).",
-        "Written as lon,lat vertex lists grouped under `> name,code` headers, the format " *
-        "`load_coastline_polygons` reads. This replaces the hand-drawn regional outline that " *
-        "previously shipped in the repository, which described Nova Scotia with a handful of " *
-        "vertices and left most of the domain's land unmasked."
+        "Written as GeoParquet: one row per clipped LineString with `id`, `name`, `code` and " *
+        "`geometry` columns, which `load_coastline`/`load_dataset` reads. This replaces the " *
+        "hand-drawn regional outline that previously shipped in the repository, which " *
+        "described Nova Scotia with a handful of vertices and left most of the domain's land " *
+        "unmasked."
     ),
 
     :tides => DataSource(
@@ -885,7 +993,7 @@ const DATA_SOURCES = Dict{Symbol, DataSource}(
         :gridded, true,
         "https://zenodo.org/records/8074917",
         [
-            "MEASURED AND CORRECT FOR THIS STUDY AREA. Zenodo 8074917, 'TPXO9 data used for ICON-O tides evaluation', open, CC-BY-4.0. The member `TPXO9_datafiles/u_tpxo9.v1.nc` is the GLOBAL harmonic velocity solution: lon_u spans 0..360, lat_u spans -90..90, with 60 constituents. Verified by inflating only a header prefix of the archived member, so the full 1.4 GB was never downloaded. Extract it with `fetch_input(:tides)`; the archive URL is https://zenodo.org/api/records/8074917/files/TPXO9_datafiles.zip/content",
+            "MEASURED AND CORRECT FOR THIS STUDY AREA. Zenodo 8074917, 'TPXO9 data used for ICON-O tides evaluation', open, CC-BY-4.0. The member `TPXO9_datafiles/u_tpxo9.v1.nc` is the GLOBAL harmonic velocity solution: lon_u spans 0..360, lat_u spans -90..90, with 15 constituents. Verified by inflating only a header prefix of the archived member, so the full 1.4 GB was never downloaded. Extract it with `fetch_input(:tides)`; the archive URL is https://zenodo.org/api/records/8074917/files/TPXO9_datafiles.zip/content",
             "DO NOT USE for this study area. Two smaller archives look equivalent and are NOT, both measured: the 48.7 MB `TPXO9_atlas_v2.zip` on Zenodo 22970362 (pyTMD test data) spans only lat -34.97..14.97, and the `*_remap*` members in record 8074917 are regional (e.g. h_tpxo9_remap3600x1800_sonett.nc spans lon -30..30, lat -55..-10). A tidal archive must be checked against its own lat range before use; the reader raises an error naming the actual coverage rather than returning an empty box.",
             "TPXO9-Atlas from the publisher, https://www.tpxo.atlas.oregonstate.edu (free and open, but the host does not resolve from every network, including this one).",
             "FES2014 / FES2022 from AVISO, https://www.aviso.altimetry.fr (AVISO requires a free account).",

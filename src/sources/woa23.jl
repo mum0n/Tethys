@@ -9,24 +9,178 @@ import Interpolations: interpolate, extrapolate, Gridded, Linear, Flat
 using Statistics
 
 """
+    ModelledFallback(f, label)
+
+A callable stand-in for a measured field that could not be obtained. `f` has the
+interpolator signature `(lon, lat, z)`, `label` names what it replaces and in which units,
+and `modelled` is always true, so a caller can tell a model from a measurement without
+inspecting the values.
+"""
+struct ModelledFallback
+    f::Function
+    label::String
+    modelled::Bool
+end
+ModelledFallback(f::Function, label::AbstractString) = ModelledFallback(f, String(label), true)
+(m::ModelledFallback)(lon, lat, z) = m.f(lon, lat, z)
+
+"""
+    _dds_dimensions(dds, varname) -> Vector{String}
+
+Dimension names of `varname`, in declaration order, from an OPeNDAP DDS header.
+"""
+function _dds_dimensions(dds::AbstractString, varname::AbstractString)
+    for line in split(dds, '\n')
+        m = match(Regex("\\b$(varname)\\["), line)
+        m === nothing && continue
+        return [String(d.captures[1]) for d in eachmatch(r"(\w+)\s*=", line[m.offset:end])]
+    end
+    error("OPeNDAP DDS declares no variable $(repr(varname)). Header:\n$(dds)")
+end
+
+"""
+    _dds_dimension_size(dds, dimname) -> Int
+
+Size of a coordinate declaration (`Float64 depth[depth = 102];`) in an OPeNDAP DDS
+header. The declaration is matched explicitly, so a variable's own `[depth = n]` slice
+cannot be mistaken for it.
+"""
+function _dds_dimension_size(dds::AbstractString, dimname::AbstractString)
+    m = match(Regex("\\b$(dimname)\\s*\\[\\s*$(dimname)\\s*=\\s*(\\d+)\\s*\\]"), dds)
+    m === nothing && error("OPeNDAP DDS declares no $(dimname) coordinate. Header:\n$(dds)")
+    return parse(Int, m.captures[1])
+end
+
+"""
+    _opendap_constraint(dds, varname, windows) -> String
+
+The OPeNDAP constraint for `varname`, with one slice per dimension in the order the DDS
+declares them, followed by the coordinate projections the subset needs.
+"""
+function _opendap_constraint(dds::AbstractString, varname::AbstractString, windows)
+    dims = _dds_dimensions(dds, varname)
+    function window(dim)
+        key = Symbol(dim)
+        key in keys(windows) || error(
+            "OPeNDAP variable $(repr(varname)) has dimension $(repr(dim)), which has no " *
+            "requested window. Known windows: $(sort(string.(keys(windows)))).")
+        return getproperty(windows, key)
+    end
+    parts = String[varname * join(window.(dims))]
+    for coord in ("lon", "lat", "depth", "time")
+        occursin(Regex("\\b$(coord)\\s*\\["), dds) && push!(parts, coord * window(coord))
+    end
+    return join(parts, ",")
+end
+
+"""
+    _record_woa_source!(ds, url, month, lon_range, lat_range) -> ds
+
+Record what was actually fetched on the store's attributes: the URL, the month and the
+requested window, plus the source resolution read from the coordinates. The store name
+is a stable cache key and does not encode the resolution (oxygen is 1.00 degree), so this
+attribute is the record of the grid the values are on.
+"""
+function _record_woa_source!(ds, url::AbstractString, month::Integer, lon_range, lat_range)
+    lons, _ = axis(ds, :lon)
+    lats, _ = axis(ds, :lat)
+    res_lon = length(lons) > 1 ? abs(lons[2] - lons[1]) : 0.0
+    res_lat = length(lats) > 1 ? abs(lats[2] - lats[1]) : 0.0
+    ds.attrs["source_url"] = String(url)
+    ds.attrs["source_resolution_deg"] = res_lon == res_lat ? res_lon : [res_lon, res_lat]
+    ds.attrs["requested_lon_range"] = [Float64(lon_range[1]), Float64(lon_range[2])]
+    ds.attrs["requested_lat_range"] = [Float64(lat_range[1]), Float64(lat_range[2])]
+    ds.attrs["month"] = Int(month)
+    return ds
+end
+
+"""
+    _woa_store_matches(filepath, varname, lon_range, lat_range) -> Bool
+
+Whether a cached WOA23 store is usable for the request: it holds `varname`, the
+variable's declared axes agree with the coordinate lengths, and its lon/lat coverage
+contains the requested window (to half a source cell). A store from a smaller window,
+or one written with mislabelled dimensions, is rejected so the caller refetches rather
+than reading the wrong subset.
+"""
+function _woa_store_matches(filepath::AbstractString, varname::AbstractString,
+                           lon_range, lat_range)
+    try
+        ds = load_dataset(filepath)
+        haskey(ds.variables, varname) || return false
+        lons, _ = axis(ds, :lon)
+        lats, _ = axis(ds, :lat)
+        deps, _ = axis(ds, :depth)
+        (isempty(lons) || isempty(lats) || isempty(deps)) && return false
+        ga = ds.variables[varname]
+        expected = Dict(:lon => length(lons), :lat => length(lats),
+                        :depth => length(deps))
+        for (k, d) in enumerate(ga.dims)
+            name = standardize_dimension_name(d.name)
+            if haskey(expected, name) && size(ga.data, k) != expected[name]
+                return false
+            end
+        end
+        dlon = length(lons) > 1 ? abs(lons[2] - lons[1]) : 0.0
+        dlat = length(lats) > 1 ? abs(lats[2] - lats[1]) : 0.0
+        lon_lo, lon_hi = minmax(Float64(lon_range[1]), Float64(lon_range[2]))
+        lat_lo, lat_hi = minmax(Float64(lat_range[1]), Float64(lat_range[2]))
+        return minimum(lons) <= lon_lo + 0.5 * dlon &&
+               maximum(lons) >= lon_hi - 0.5 * dlon &&
+               minimum(lats) <= lat_lo + 0.5 * dlat &&
+               maximum(lats) >= lat_hi - 0.5 * dlat
+    catch
+        return false
+    end
+end
+
+"""
     fetch_woa23(; lon_range = (-71.0, -53.0), lat_range = (40.0, 48.5), month = 0,
                 output_dir = "inputs", include_o2 = true, backend = :zarr,
-                verbose = true, strict = true) -> NamedTuple
+                verbose = true, strict = true, force = false) -> NamedTuple
 
-Fetch WOA23 temperature, salinity, and oxygen climatology as TethysDatasets.
+Fetch WOA23 temperature, salinity, and oxygen climatology as TethysDatasets, and return
+interpolators for them plus the modelled biogeochemical stand-ins.
 
 # Arguments
-- `lon_range`: Longitude bounds (min, max)
-- `lat_range`: Latitude bounds (min, max)
-- `month`: Month (0 = annual mean, 1-12 = specific month)
-- `output_dir`: Output directory
-- `include_o2`: Include oxygen data
-- `backend`: Storage backend (:zarr, :netcdf)
-- `verbose`: Print progress messages
-- `strict`: error when a source is unavailable instead of substituting a modelled value
+- `lon_range`, `lat_range`: Longitude and latitude bounds. A reversed pair is normalized
+  with `minmax`; a range that does not overlap the WOA23 grid is an error.
+- `month`: `0` for the annual mean, `1`-`12` for a month. Any other value is an error.
+- `output_dir`: Directory the per-variable stores are written to.
+- `output_path`: The canonical spelling of `output_dir` used by the other fetchers.
+  WOA23 writes one store per variable into a directory, so only the directory part is
+  used and the basename is discarded. Passing both `output_dir` and `output_path` is an
+  error rather than a silent preference for one.
+- `include_o2`: Fetch and load oxygen. When false the oxygen store is neither fetched
+  nor read, and `oxygen_fn` is a labelled modelled fallback.
+- `backend`: Storage backend (`:zarr`, `:netcdf`).
+- `verbose`: Print progress messages.
+- `strict`: Error when a requested measured source cannot be obtained instead of
+  substituting a modelled value. Modelled stand-ins that are always returned
+  (nutrients, oxygen saturation) are wrapped in `ModelledFallback` whatever `strict`
+  is, so a caller can tell them from measurements.
+- `force`: Rebuild a store even when it is cached, overwriting it.
+
+# Source preference
+Each variable is tried in this order:
+- temperature and salinity: the NCEI static 0.25-degree file, then the 1.00-degree
+  file, then the OPeNDAP mirrors at NCEI, UCAR, Rutgers, and NODC, in that order;
+- oxygen: the NCEI static 1.00-degree file, then the 5.00-degree file, then the NCEI
+  OPeNDAP endpoint.
+
+The store names are a stable cache key (`woa23_<var>_<mm>_0.25deg.zarr`), not a claim
+about the grid: oxygen is published at 1.00 degree (5.00 as a fallback). The resolution
+actually fetched is recorded in each store's attributes.
+
+# Interpolator behaviour
+Interpolators are trilinear on `(lon, lat, z)`, with `z` negative up (metres, 0 at the
+surface). Outside the fetched window they hold the nearest edge value
+(`Interpolations.Flat`), horizontally and vertically: there is no extrapolation beyond
+the last valid cell.
 
 # Returns
-NamedTuple with file paths and interpolator functions.
+NamedTuple with store paths and callable fields. Measured fields are plain functions;
+modelled stand-ins are `ModelledFallback` callables carrying `label` and `modelled`.
 """
 function fetch_woa23(;
     lon_range::Tuple{Real, Real} = (-71.0, -53.0),
@@ -51,37 +205,71 @@ function fetch_woa23(;
         output_dir = dirname(output_path)
     end
     mkpath(output_dir)
+    0 <= month <= 12 || error(
+        "month must be 0 (annual mean) or 1..12, got $(month).")
     month_str = lpad(string(month), 2, '0')
 
-    i_dep_hi = 101
+    # Normalize and validate the request once, up front: a reversed pair is the same
+    # window, and a window that misses the grid must fail before any download rather
+    # than after one (or silently become an empty subset).
+    function checked_ranges()
+        lon_lo, lon_hi = minmax(Float64(lon_range[1]), Float64(lon_range[2]))
+        lat_lo, lat_hi = minmax(Float64(lat_range[1]), Float64(lat_range[2]))
+        all(isfinite, (lon_lo, lon_hi, lat_lo, lat_hi)) ||
+            error("lon_range and lat_range must be finite, got $(lon_range) and $(lat_range).")
+        (lon_hi < -180.0 || lon_lo > 180.0) && error(
+            "Longitude range $(lon_range) does not overlap the WOA23 grid [-180, 180].")
+        (lat_hi < -90.0 || lat_lo > 90.0) && error(
+            "Latitude range $(lat_range) does not overlap the WOA23 grid [-90, 90].")
+        return lon_lo, lon_hi, lat_lo, lat_hi
+    end
+    checked_ranges()
 
-    # WOA23 provides 0.25 deg (1441x721) and 1.00 deg (361x181) grids.
-    # Grid indices are bounded to valid OPeNDAP coordinate indices [0, lon_max] and [0, lat_max].
+    # WOA23 provides 0.25 deg (1441x721) and 1.00 deg (361x181) grids. The index maxima
+    # are the last valid OPeNDAP indices, so 0:lon_max spans the whole axis.
     function grid_indices(res_deg)
         lon_max = round(Int, 360.0 / res_deg)
         lat_max = round(Int, 180.0 / res_deg)
-        raw_i_lo = round(Int, (Float64(lon_range[1]) + 180.0) / res_deg)
-        raw_i_hi = round(Int, (Float64(lon_range[2]) + 180.0) / res_deg)
-        raw_j_lo = round(Int, (Float64(lat_range[1]) + 90.0) / res_deg)
-        raw_j_hi = round(Int, (Float64(lat_range[2]) + 90.0) / res_deg)
-
-        i_lo = max(0, min(raw_i_lo, lon_max))
-        i_hi = max(0, min(raw_i_hi, lon_max))
-        j_lo = max(0, min(raw_j_lo, lat_max))
-        j_hi = max(0, min(raw_j_hi, lat_max))
+        lon_lo, lon_hi, lat_lo, lat_hi = checked_ranges()
+        # A partially overlapping request is clipped to the grid; a request with no
+        # overlap raised above rather than being silently clamped into a corner.
+        i_lo = clamp(round(Int, (lon_lo + 180.0) / res_deg), 0, lon_max)
+        i_hi = clamp(round(Int, (lon_hi + 180.0) / res_deg), 0, lon_max)
+        j_lo = clamp(round(Int, (lat_lo + 90.0) / res_deg), 0, lat_max)
+        j_hi = clamp(round(Int, (lat_hi + 90.0) / res_deg), 0, lat_max)
         return i_lo, i_hi, j_lo, j_hi
     end
 
-    # OPeNDAP windows: one axis range per requested coordinate, all on the same grid. The
-    # subset string is built once per `res_deg` rather than recomputed per axis, so a
-    # change to `grid_indices` cannot leave one axis on a stale window.
-    function opendap_windows(; res_deg = 0.25)
+    # OPeNDAP windows: one slice per coordinate, all on the same grid. The depth window
+    # is the file's own level count (read from its DDS header), never a hard-coded 102.
+    function opendap_windows(; res_deg = 0.25, n_depth::Integer, n_time::Integer = 1)
+        n_depth >= 1 || error("WOA23 depth axis is empty; nothing to request.")
+        n_time >= 1 || error("WOA23 time axis is empty; nothing to request.")
         i_lo, i_hi, j_lo, j_hi = grid_indices(res_deg)
-        (lon = "[$(i_lo):1:$(i_hi)]", lat = "[$(j_lo):1:$(j_hi)]")
+        (lon = "[$(i_lo):1:$(i_hi)]", lat = "[$(j_lo):1:$(j_hi)]",
+         depth = "[0:1:$(n_depth - 1)]", time = "[0:1:0]")
     end
 
-    """Depth index range shared by every WOA23 product."""
-    opendap_depth() = "depth[0:1:$(i_dep_hi)]"
+    # The source declares its dimensions in a DDS header; read it once per OPeNDAP
+    # candidate, then build the 4D constraint from that declaration rather than from an
+    # assumed order. This is also how the depth window is bounded by the file's levels.
+    function opendap_candidate(base_url, varname, res_deg)
+        return () -> begin
+            scratch_dds = joinpath(output_dir, ".woa23-$(varname)-$(month_str).dds")
+            try
+                download_to_path(base_url * ".dds", scratch_dds;
+                                 verbose = false, retries = 2)
+                dds = read(scratch_dds, String)
+                n_depth = _dds_dimension_size(dds, "depth")
+                n_time = _dds_dimension_size(dds, "time")
+                win = opendap_windows(; res_deg = res_deg, n_depth = n_depth,
+                                      n_time = n_time)
+                return base_url * "?" * _opendap_constraint(dds, varname, win)
+            finally
+                rm(scratch_dds, force = true)
+            end
+        end
+    end
 
     function woa_url_candidates(variable_letter, varname)
         sub_dir = if variable_letter == "t"
@@ -94,14 +282,18 @@ function fetch_woa23(;
             "nutrients"
         end
 
-            urls = String[]
+            # A candidate is either a URL or a zero-argument closure resolving one. The
+            # OPeNDAP entries are closures because their constraint depends on the DDS
+            # header, which is only worth requesting once the static files have failed.
+            urls = Any[]
             if variable_letter in ["o", "O", "A"]
                 # Oxygen is published at 1.00 and 5.00 degree only, so its subset window is
                 # built on the 1.00 grid - the grid the URL names, not the 0.25 one.
-                ow = opendap_windows(; res_deg = 1.00)
                 push!(urls, "https://www.ncei.noaa.gov/data/oceans/woa/WOA23/DATA/oxygen/netcdf/all/1.00/woa23_all_o$(month_str)_01.nc")
                 push!(urls, "https://www.ncei.noaa.gov/data/oceans/woa/WOA23/DATA/oxygen/netcdf/all/5.00/woa23_all_o$(month_str)_05.nc")
-                push!(urls, "https://www.ncei.noaa.gov/thredds/dodsC/ncei/woa/oxygen/netcdf/all/1.00/woa23_all_o$(month_str)_01.nc?$(varname)$(ow.lon),lat$(ow.lat),$(opendap_depth()),time[0:1:0]")
+                push!(urls, opendap_candidate(
+                    "https://www.ncei.noaa.gov/thredds/dodsC/ncei/woa/oxygen/netcdf/all/1.00/woa23_all_o$(month_str)_01.nc",
+                    varname, 1.00))
             else
             base_fn_25 = "woa23_A5B4_$(variable_letter)$(month_str)_04.nc"
             base_fn_1  = "woa23_A5B4_$(variable_letter)$(month_str)_01.nc"
@@ -112,23 +304,20 @@ function fetch_woa23(;
             push!(urls, "$(static_base)/$(path_25)/$(base_fn_25)")
             push!(urls, "$(static_base)/$(path_1)/$(base_fn_1)")
 
-            # A5B4 files are 0.25 deg: the bounding index window is aligned to that grid. Each axis
-            # gets its own range from one call, so all three axes describe the same window.
-            win = opendap_windows(; res_deg = 0.25)
-            subset_str = string(varname, win.lon, ",",
-                                "lon", win.lon, ",",
-                                "lat", win.lat, ",",
-                                "$(opendap_depth()),time[0:1:0]")
             for thredds in ("https://www.ncei.noaa.gov/thredds/dodsC/ncei/woa",
                             "https://thredds.ucar.edu/thredds/dodsC/ncei/woa",
                             "https://tds.marine.rutgers.edu/thredds/dodsC/ncei/woa",
                             "https://data.nodc.noaa.gov/thredds/dodsC/ncei/woa")
-                push!(urls, "$(thredds)/$(path_25)/$(base_fn_25)?$(subset_str)")
+                push!(urls, opendap_candidate("$(thredds)/$(path_25)/$(base_fn_25)",
+                                              varname, 0.25))
             end
         end
         urls
     end
 
+    # The names are a stable cache key, not a resolution claim: oxygen is fetched at
+    # 1.00 degree (5.00 as fallback) even though the name says 0.25deg. The resolution
+    # actually used is written into each store's attributes by `_record_woa_source!`.
     t_file = joinpath(output_dir, "woa23_temperature_$(month_str)_0.25deg.zarr")
     s_file = joinpath(output_dir, "woa23_salinity_$(month_str)_0.25deg.zarr")
     o_file = joinpath(output_dir, "woa23_oxygen_$(month_str)_0.25deg.zarr")
@@ -147,20 +336,28 @@ function fetch_woa23(;
         # = true)` silently returned a store it was asked to rebuild, because the adapter
         # passes `force` straight through and this signature had nowhere to put it.
         if is_cached(out_path) && !force
-            verbose && println("WOA23: using cached store $(out_path)")
-            continue
+            if _woa_store_matches(out_path, varname, lon_range, lat_range)
+                verbose && println("WOA23: using cached store $(out_path)")
+                continue
+            end
+            verbose && println("WOA23: cached store $(out_path) does not cover the " *
+                               "requested window $(lon_range) x $(lat_range); refetching.")
         end
         downloaded = false
         failure = ""
-        for url in woa_url_candidates(variable_letter, varname)
-            verbose && println("Fetching WOA23 from:\n  $(url[1:min(80, length(url))])...")
+        for candidate in woa_url_candidates(variable_letter, varname)
             try
+                url = candidate isa AbstractString ? candidate : candidate()
+                verbose && println("Fetching WOA23 from:\n  $(url[1:min(80, length(url))])...")
                 # Scratch beside the destination on purpose: a WOA23 file is hundreds of
                 # MB and must not land in the OS temp directory.
                 scratch = joinpath(output_dir, ".woa23-$(variable_letter)$(month_str).nc")
                 download_to_path(url, scratch; verbose = verbose)
                 ds = load_dataset(scratch; backend = :ncdatasets)
-                save_dataset(out_path, ds; backend = backend)
+                _record_woa_source!(ds, url, month, lon_range, lat_range)
+                # `overwrite = true` because reaching here means either `force` or a cache
+                # that does not cover the request: the destination is known to be replaced.
+                save_dataset(out_path, ds; backend = backend, overwrite = true)
                 rm(scratch, force = true)
                 verbose && println("  -> Saved to $(out_path)")
                 downloaded = true
@@ -182,12 +379,16 @@ function fetch_woa23(;
 
     # Build interpolators
     function make_woa_interpolator(filepath, varname, fallback_val)
-        if !is_cached(filepath)
-            verbose && println("WOA23: file $(filepath) not found -- using physical fallback.")
-            return if fallback_val isa Function
+        if !is_cached(filepath) ||
+           !_woa_store_matches(filepath, varname, lon_range, lat_range)
+            verbose && println("WOA23: no usable store at $(filepath) -- using physical fallback.")
+            return if fallback_val isa ModelledFallback
                 fallback_val
+            elseif fallback_val isa Function
+                ModelledFallback(fallback_val, "modelled fallback for $(varname)")
             else
-                (lon, lat, z) -> Float64(fallback_val)
+                ModelledFallback((lon, lat, z) -> Float64(fallback_val),
+                                 "modelled fallback for $(varname)")
             end
         end
 
@@ -209,8 +410,11 @@ function fetch_woa23(;
         lats, lat_dim = axis(ds, :lat)
         deps, dep_dim = axis(ds, :depth)
 
-        # WOA depth is positive-down; the interpolators take negative-up.
-        deps_neg, _ = to_positive_down(-deps)
+        # WOA depth is positive-down; the interpolators take negative-up z (0 at the
+        # surface, negative below), which is also what the fallbacks and the Flat
+        # extrapolation assume.
+        deps_down, _ = to_positive_down(deps)
+        deps_neg = -deps_down
 
         # Orientation comes from the variable's own dimensions, not from position: a file
         # that stores (lat, lon, depth) is permuted into (lon, lat, depth) here, so the
@@ -256,7 +460,8 @@ function fetch_woa23(;
         # Repair NaN cells (land masking, etc.)
         n_gap, n_landcol = _repair_woa_field!(field_3d)
         if verbose && (n_gap > 0 || n_landcol > 0)
-            println("WOA23: repaired $(n_gap) masked level(s) and filled $(n_landcol) columns.")
+            println("WOA23: repaired $(n_gap) masked level(s); left $(n_landcol) " *
+                    "all-NaN column(s) (land) as NaN.")
         end
 
         # Degenerate singleton axes are expanded or sliced so Interpolations.jl
@@ -295,28 +500,45 @@ function fetch_woa23(;
         return woa_interp
     end
 
-    # Physical fallbacks for Northwest Atlantic shelf
+    # Physical fallbacks for Northwest Atlantic shelf. Oxygen is in ml/L, the unit of
+    # WOA23's `o_an` (no umol/kg conversion is applied; see the manifest note).
     t_fallback(lon, lat, z) = z > -20.0 ? 14.0 : (z > -80.0 ? 2.0 : 8.0)
     s_fallback(lon, lat, z) = 31.5 + 3.0 * (1.0 - exp(-abs(Float64(z)) / 150.0))
-    o2_fallback(lon, lat, z) = 300.0 - 95.0 * (1.0 - exp(-abs(Float64(z)) / 150.0))
+    o2_fallback(lon, lat, z) = 6.5 - 4.5 * (1.0 - exp(-abs(Float64(z)) / 150.0))
     o2_sat_fallback(lon, lat, z) = 98.0 - 28.0 * (1.0 - exp(-abs(Float64(z)) / 150.0))
 
     t_fn = make_woa_interpolator(t_file, "t_an", t_fallback)
     s_fn = make_woa_interpolator(s_file, "s_an", s_fallback)
-    o_fn = make_woa_interpolator(o_file, "o_an", o2_fallback)
+    # `include_o2 = false` means the oxygen store is not read, even when one is cached:
+    # the caller asked for a smaller product, so the flag is honoured here as well as in
+    # the fetch loop.
+    o_fn = include_o2 ?
+        make_woa_interpolator(o_file, "o_an", o2_fallback) :
+        ModelledFallback(o2_fallback,
+                         "modelled dissolved oxygen (ml/L); include_o2=false")
 
     return (
         temperature_file = t_file,
         salinity_file    = s_file,
-        oxygen_file      = o_file,
+        oxygen_file      = include_o2 ? o_file : nothing,
         temperature_fn   = t_fn,
         salinity_fn      = s_fn,
         oxygen_fn        = o_fn,
-        oxygen_sat_fn    = o2_sat_fallback,
-        nitrate_fn       = (lon, lat, z) -> 2.0 + 18.0 * (1.0 - exp(-abs(Float64(z)) / 100.0)),
-        phosphate_fn     = (lon, lat, z) -> 0.3 + 1.2 * (1.0 - exp(-abs(Float64(z)) / 100.0)),
-        silicate_fn      = (lon, lat, z) -> 4.0 + 22.0 * (1.0 - exp(-abs(Float64(z)) / 120.0)),
-        aou_fn           = (lon, lat, z) -> 10.0 + 90.0 * (1.0 - exp(-abs(Float64(z)) / 150.0))
+        oxygen_sat_fn    = ModelledFallback(
+            o2_sat_fallback,
+            "modelled oxygen saturation (percent); no WOA23 saturation product is fetched"),
+        nitrate_fn       = ModelledFallback(
+            (lon, lat, z) -> 2.0 + 18.0 * (1.0 - exp(-abs(Float64(z)) / 100.0)),
+            "modelled nitrate (umol/kg); WOA23 nutrients are not fetched"),
+        phosphate_fn     = ModelledFallback(
+            (lon, lat, z) -> 0.3 + 1.2 * (1.0 - exp(-abs(Float64(z)) / 100.0)),
+            "modelled phosphate (umol/kg); WOA23 nutrients are not fetched"),
+        silicate_fn      = ModelledFallback(
+            (lon, lat, z) -> 4.0 + 22.0 * (1.0 - exp(-abs(Float64(z)) / 120.0)),
+            "modelled silicate (umol/kg); WOA23 nutrients are not fetched"),
+        aou_fn           = ModelledFallback(
+            (lon, lat, z) -> 10.0 + 90.0 * (1.0 - exp(-abs(Float64(z)) / 150.0)),
+            "modelled apparent oxygen utilisation (umol/kg); not a WOA23 product")
     )
 end
 
@@ -335,6 +557,8 @@ function _repair_woa_field!(field_3d)
 
     for j in 1:n_lat, i in 1:n_lon
         valid = findall(k -> !isnan(field_3d[i, j, k]), 1:n_dep)
+        # A column with no valid level is land (or wholly unsampled): it stays NaN, which
+        # is what the docstring promises and what keeps a sea floor from appearing there.
         isempty(valid) && (n_empty += 1; continue)
 
         first_v, last_v = first(valid), last(valid)
@@ -352,15 +576,6 @@ function _repair_woa_field!(field_3d)
                     field_3d[i, j, lo] * (1 - w) + field_3d[i, j, hi] * w
             end
             n_gap += 1
-        end
-    end
-
-    if n_empty > 0
-        good = filter(!isnan, field_3d)
-        fill_value = isempty(good) ? 0.0 : sum(good) / length(good)
-        for j in 1:n_lat, i in 1:n_lon
-            all(!isnan, @view field_3d[i, j, :]) && continue
-            field_3d[i, j, :] .= fill_value
         end
     end
 

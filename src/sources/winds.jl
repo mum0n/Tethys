@@ -56,8 +56,20 @@ function _wind_cache_valid(
         if want_gridded && get(ds.attrs, "source", "") == "Open-Meteo ERA5 (single point)"
             return false
         end
+        all(isfinite, times) || return false
         d0 = Date(split(strip(time_iso), "T")[1])
         d1 = Date(split(strip(end_time_iso), "T")[1])
+        # Compare the requested days with the store's own record, not just its length:
+        # a one-day request passed the old length test against any cache.
+        get(ds.attrs, "date", nothing) == string(d0) || return false
+        cached_end = get(ds.attrs, "end_date", nothing)
+        if cached_end === nothing
+            # Stores written before `end_date` was recorded are only trustworthy for a
+            # one-day request; anything longer may be missing days.
+            d1 == d0 || return false
+        else
+            cached_end == string(d1) || return false
+        end
         expected_h = max(1, (Dates.value(d1 - d0) + 1) * 24)
         length(times) >= expected_h - 24 || return false
         return true
@@ -108,6 +120,20 @@ function _parse_open_meteo_hourly_block(hourly::AbstractDict)
         cloud = hourly_vector("cloud_cover"),
         sw_down = hourly_vector("shortwave_radiation"),
     )
+end
+
+"""
+    _parse_hourly_time(s) -> DateTime
+
+Parse an Open-Meteo ISO timestamp (`2023-06-01T00:00`, optionally with seconds or a
+trailing `Z`) into a `DateTime`.
+"""
+function _parse_hourly_time(s::AbstractString)
+    t = replace(strip(s), "Z" => "")
+    parts = split(t, 'T')
+    length(parts) == 2 || error("Open-Meteo time stamp $(repr(s)) is not a date and time.")
+    length(split(parts[2], ':')) == 2 && (t *= ":00")
+    return DateTime(t)
 end
 
 function fetch_open_meteo_winds(;
@@ -178,10 +204,19 @@ function fetch_open_meteo_winds(;
         end
     end
 
-    nt = length(parsed_pts[1].times)
-    all(p -> length(p.times) == nt, parsed_pts) ||
-        error("Open-Meteo spatial lattice nodes returned inconsistent time lengths.")
-
+    # The time axis is the timestamps the service returned, not an hour count: a request
+    # can start off the hour or carry gaps, and a fabricated 0:3600:... axis would
+    # silently relabel the data.
+    times_raw = parsed_pts[1].times
+    all(p -> p.times == times_raw, parsed_pts) ||
+        error("Open-Meteo lattice nodes returned different time stamps.")
+    nt = length(times_raw)
+    nt >= 1 || error("Open-Meteo returned an empty time axis.")
+    origin = DateTime(date_str * "T00:00:00")
+    time_secs = Float64[Dates.value(_parse_hourly_time(ts) - origin) / 1000
+                        for ts in times_raw]
+    issorted(time_secs) || error(
+        "Open-Meteo time stamps are not increasing: $(first(times_raw)) .. $(last(times_raw)).")
     have_flux = all(
         p -> !(isnothing(p.air_t) || isnothing(p.sfc_p) || isnothing(p.rel_hum) ||
                isnothing(p.cloud) || isnothing(p.sw_down)),
@@ -191,7 +226,6 @@ function fetch_open_meteo_winds(;
     n_lon, n_lat = use_grid_fetch ? (16, 12) : (4, 4)
     lon_coords = collect(range(Float64(lon_range[1]), Float64(lon_range[2]); length = n_lon))
     lat_coords = collect(range(Float64(lat_range[1]), Float64(lat_range[2]); length = n_lat))
-    time_secs  = collect(range(0.0, step = 3600.0, length = nt))
 
     # Precompute bilinear interpolation brackets from (nx_q, ny_q) lattice onto (n_lon, n_lat)
     ix0 = Vector{Int}(undef, n_lon)
@@ -271,6 +305,7 @@ function fetch_open_meteo_winds(;
             "point time series replicated over the requested domain",
         "requested_domain" => [Float64(lon_range[1]), Float64(lon_range[2]), Float64(lat_range[1]), Float64(lat_range[2])],
         "date" => date_str,
+        "end_date" => end_date_str,
     )
 
     # Create TethysDataset
@@ -296,7 +331,7 @@ function fetch_open_meteo_winds(;
                 ("air_temperature", p -> p.air_t,   1.0,   273.15, "K",       "air_temperature"),
                 ("surface_pressure", p -> p.sfc_p,  100.0, 0.0,    "Pa",      "surface_air_pressure"),
                 ("relative_humidity", p -> p.rel_hum, 1.0, 0.0,    "percent", "relative_humidity"),
-                ("cloud_fraction", p -> p.cloud,    1.0,   0.0,    "1",       "cloud_area_fraction"),
+                ("cloud_fraction", p -> p.cloud,    1.0,   0.0,    "percent", "cloud_area_fraction"),
                 ("sw_down", p -> p.sw_down,         1.0,   0.0,    "W m-2",   "surface_downwelling_shortwave_flux"),
             )
             node_mat = [getter(pt_at(i_q, j_q)) for i_q in 1:nx_q, j_q in 1:ny_q]
@@ -323,7 +358,8 @@ end
     load_wind_stress(filepath::AbstractString) -> NamedTuple
 
 Read wind stress from a Tethys wind file.
-Returns (tau_x, tau_y, tau_max, speed10_rms) where stresses are domain means.
+Returns (tau_x, tau_y, tau_max, speed10_rms) where stresses are domain means and
+`speed10_rms` is the root-mean-square 10 m wind speed, not the speed of the mean stress.
 """
 function load_wind_stress(filepath::AbstractString)
     ds = load_dataset(filepath)
@@ -337,7 +373,11 @@ function load_wind_stress(filepath::AbstractString)
     tau_x = sum(tx[finite]) / count(finite)
     tau_y = sum(ty[finite]) / count(finite)
     tau_max = maximum(hypot.(tx, ty)[finite])
-    speed10_rms = wind_speed_from_stress(hypot(tau_x, tau_y))
+    # RMS of the speed, not the speed of the mean stress: averaging the vector stress
+    # first loses the part that changes direction, so it always understates the speed.
+    speeds = Float64[wind_speed_from_stress(hypot(tx[i], ty[i]))
+                     for i in eachindex(tx, ty) if finite[i]]
+    speed10_rms = sqrt(sum(abs2, speeds) / length(speeds))
     
     return (tau_x = tau_x, tau_y = tau_y, tau_max = tau_max, speed10_rms = speed10_rms)
 end
@@ -380,11 +420,18 @@ Recover 10m wind speed from kinematic surface stress. Inverse of
 Magnitude, not signed value: a tailwind convention is not defined here, so a negative input
 is taken by its absolute value and yields the same speed as its positive counterpart. Zero
 is zero without a search.
+
+A non-finite input returns `NaN` - there is no speed it could mean - and a stress beyond
+the inversion bracket (120 m/s) is an error rather than being capped at the top of it.
 """
 function wind_speed_from_stress(tau::Real; ρ_air::Real = 1.225, ρ_water::Real = 1025.0)
     t = abs(Float64(tau))
+    isfinite(t) || return NaN
     t <= 0 && return 0.0
     lo, hi = 0.0, 120.0
+    s_max = wind_speed_to_kinematic_stress(hi, 0.0; ρ_air = ρ_air, ρ_water = ρ_water)[1]
+    t > s_max && error("wind stress |tau| = $(t) m2 s-2 exceeds the inversion bracket " *
+                       "($(s_max) at $(hi) m/s); the drag law is not valid there.")
     for _ in 1:80
         mid = 0.5 * (lo + hi)
         s = wind_speed_to_kinematic_stress(mid, 0.0; ρ_air = ρ_air, ρ_water = ρ_water)[1]
@@ -394,12 +441,71 @@ function wind_speed_from_stress(tau::Real; ρ_air::Real = 1.225, ρ_water::Real 
 end
 
 """
+    _bracket_coord(coord, v) -> (i0, i1, w)
+
+Indices bracketing `v` on an ascending coordinate vector, and the weight of `i1`.
+Outside the axis the nearest edge index is returned with weight zero, so a sample never
+extrapolates.
+"""
+function _bracket_coord(coord::AbstractVector{<:Real}, v::Real)
+    n = length(coord)
+    n >= 1 || error("Cannot bracket $(v) on an empty coordinate axis.")
+    n == 1 && return (1, 1, 0.0)
+    val = Float64(v)
+    val <= coord[1] && return (1, 1, 0.0)
+    val >= coord[n] && return (n, n, 0.0)
+    i = searchsortedlast(coord, val)
+    w = (val - Float64(coord[i])) / (Float64(coord[i + 1]) - Float64(coord[i]))
+    return (i, i + 1, w)
+end
+
+"""
+    _sample_at(field, lons, lats, x, y, k) -> Float64
+
+Bilinear sample of `field[:, :, k]` at longitude `x` and latitude `y`, holding the edge
+value outside the stored grid.
+"""
+function _sample_at(field::AbstractArray, lons, lats, x, y, k)
+    i0, i1, wx = _bracket_coord(lons, x)
+    j0, j1, wy = _bracket_coord(lats, y)
+    v00 = Float64(field[i0, j0, k]); v10 = Float64(field[i1, j0, k])
+    v01 = Float64(field[i0, j1, k]); v11 = Float64(field[i1, j1, k])
+    return (1 - wx) * (1 - wy) * v00 + wx * (1 - wy) * v10 +
+           (1 - wx) * wy * v01 + wx * wy * v11
+end
+
+"""
     build_bulk_surface_flux(wind_file::AbstractString; albedo=0.06) -> Tuple
 
-Read a surface-wind TethysDataset and return (tau_x_array, tau_y_array, heat_flux_function).
+Read a surface-wind TethysDataset and return `(tau_x_array, tau_y_array, heat_flux_function)`.
 
-Returns raw arrays and a heat_flux function that computes flux at (x, y, t, T_surf).
-The heat_flux function signature: (x, y, t, T_surf) -> flux [W/m²]
+The file must hold `tau_x`, `tau_y`, `air_temperature`, `surface_pressure`,
+`relative_humidity`, `cloud_fraction`, `sw_down`, and a `time` coordinate; a missing one is
+an error naming it rather than a degraded `nothing` return.
+
+The heat flux function has signature `(x, y, t, T_surf) -> flux [W m-2]`, positive into
+the ocean:
+
+- `x`, `y` are longitude and latitude in degrees. Every field is bilinearly interpolated
+  to that point from the stored `(lon, lat, time)` grid, holding edge values outside it.
+- `t` is seconds from the start of the stored time axis. It wraps with the record's
+  period, and an instant exactly on the period boundary takes the last sample.
+- `T_surf` is the sea-surface temperature in **kelvin**. It is validated against a
+  plausible 250-330 K range, and an out-of-range value errors naming the convention.
+
+The bulk formula is
+
+    Q = (1 - albedo) SW_down
+        + [ (1 - 0.8 c) (0.34 - 0.14 sqrt(e_a)) sigma T_a^4 - sigma T_s^4 ]
+        - rho_a cp_a C_d U (T_s - T_a)
+        - rho_a L_v C_e U (q_sat(T_s) - q_a)
+
+with `e_a` the water-vapour pressure in kPa, `c` the cloud fraction, `U` the 10 m wind
+speed recovered from the stress magnitude, `sigma` the Stefan-Boltzmann constant, and
+`q` specific humidity. `SW_down` is ERA5's all-sky downward shortwave flux and is not
+cloud-attenuated a second time. Longwave uses Brunt's apparent emissivity; the cloud
+factor is applied to the downward term only, so the two longwave terms do not cancel
+when `T_s == T_a`.
 """
 function build_bulk_surface_flux(wind_file::AbstractString; albedo::Real = 0.06)
     ds = load_dataset(wind_file)
@@ -412,8 +518,8 @@ function build_bulk_surface_flux(wind_file::AbstractString; albedo::Real = 0.06)
         push!(missing_vars, "time (coordinate)")
     end
     if !isempty(missing_vars)
-        @warn "Wind file lacks $(join(missing_vars, ", ")); no bulk heat flux can be computed."
-        return (nothing, nothing, nothing)
+        error("Wind file $(wind_file) lacks $(join(missing_vars, ", ")); " *
+              "a bulk heat flux cannot be computed from it.")
     end
 
     tx = Float64.(ds.variables["tau_x"].data)
@@ -422,20 +528,20 @@ function build_bulk_surface_flux(wind_file::AbstractString; albedo::Real = 0.06)
     ps = Float64.(ds.variables["surface_pressure"].data)
     rh = Float64.(ds.variables["relative_humidity"].data)
     cc = Float64.(ds.variables["cloud_fraction"].data)
-      sw = Float64.(ds.variables["sw_down"].data)
-      tvec = first(axis(ds, :time))
+    sw = Float64.(ds.variables["sw_down"].data)
+    tvec = first(axis(ds, :time))
+    lons, _ = axis(ds, :lon)
+    lats, _ = axis(ds, :lat)
 
     nt = size(tx, 3)
-    at(k) = Float64(ta[1, 1, k])
-    sp(k) = Float64(ps[1, 1, k])
-    rhu(k) = Float64(rh[1, 1, k]) / 100
-    swd(k) = Float64(sw[1, 1, k])
+    length(tvec) == nt || error(
+        "Wind file time coordinate has $(length(tvec)) values but its fields have $(nt) " *
+        "time slices.")
 
-    function cf(k)
-        c = Float64(cc[1, 1, k]) / 100.0
-        if c < 0.0 || c > 1.0
-            error("Cloud fraction $(c) at time index $(k) out of physical range [0, 1].")
-        end
+    function checked_cloud(c, k)
+        isfinite(c) || error("Cloud fraction $(c) at time index $(k) is not finite.")
+        (0.0 <= c <= 1.0) ||
+            error("Cloud fraction $(c) at time index $(k) is out of range [0, 1].")
         return c
     end
 
@@ -443,11 +549,13 @@ function build_bulk_surface_flux(wind_file::AbstractString; albedo::Real = 0.06)
     horizon = nt > 1 ? tvec[end] - tvec[1] : 3600.0
 
     function kof(t)
-        if horizon <= 0.0 || nt <= 1
-            return 1
-        end
-        k = Int(floor(mod(Float64(t), horizon) / tstep)) + 1
-        return k > nt ? 1 : (k < 1 ? 1 : k)
+        (horizon <= 0.0 || nt <= 1) && return 1
+        tt = Float64(t)
+        r = mod(tt, horizon)
+        # An instant exactly on the period boundary is the last sample, not the first:
+        # `mod` maps it to 0, which used to wrap it back to sample 1.
+        isapprox(r, 0.0; atol = 1e-9 * max(1.0, horizon)) && !iszero(tt) && return nt
+        return clamp(Int(floor(r / tstep)) + 1, 1, nt)
     end
 
     sigma = 5.670374419e-8
@@ -458,17 +566,32 @@ function build_bulk_surface_flux(wind_file::AbstractString; albedo::Real = 0.06)
     qsat(p, T) = 0.622 * esat(T) / (p - 0.378 * esat(T))
 
     function heat_flux(x, y, t, T_surf)
+        T_s = Float64(T_surf)
+        # Kelvin, because the air temperature above is stored in kelvin and the
+        # Stefan-Boltzmann term is absolute. A Celsius value would be ~290 K off.
+        isfinite(T_s) && 250.0 <= T_s <= 330.0 || error(
+            "heat_flux expects T_surf in kelvin, got $(T_surf). " *
+            "Convert from Celsius first: T_K = T_C + 273.15.")
         k = kof(t)
-        Ta = at(k)
-        e_a = rhu(k) * esat(Ta)
-        U = wind_speed_from_stress(hypot(Float64(tx[1, 1, k]), Float64(ty[1, 1, k])))
-        sw_net = (1 - Float64(albedo)) * (1 - 0.65 * cf(k)^2) * swd(k)
-        lw_net = sigma * T_surf^4 * (0.34 - 0.14 * e_a / 1000) * (1 - 0.8 * cf(k)) -
-                 sigma * Ta^4 * (0.34 - 0.14 * e_a / 1000) * (1 - 0.8 * cf(k))
-        sens = rho_a * cp_a * Cd * U * (T_surf - Ta)
-        qa = 0.622 * e_a / (sp(k) - 0.378 * e_a)
-        lat = rho_a * Lv * Ce * U * (qsat(sp(k), T_surf) - qa)
-        return sw_net - lw_net - sens - lat
+        Ta = _sample_at(ta, lons, lats, x, y, k)
+        p_k = _sample_at(ps, lons, lats, x, y, k)
+        rh_k = _sample_at(rh, lons, lats, x, y, k) / 100.0
+        sw_k = _sample_at(sw, lons, lats, x, y, k)
+        c = checked_cloud(_sample_at(cc, lons, lats, x, y, k) / 100.0, k)
+        U = wind_speed_from_stress(hypot(_sample_at(tx, lons, lats, x, y, k),
+                                        _sample_at(ty, lons, lats, x, y, k)))
+        e_a = rh_k * esat(Ta)                       # Pa
+        eps_a = 0.34 - 0.14 * sqrt(e_a / 1000.0)    # Brunt, vapour pressure in kPa
+        lw_down = (1 - 0.8 * c) * eps_a * sigma * Ta^4
+        lw_up = sigma * T_s^4
+        # `sw_down` is already all-sky: attenuating it by cloud again would remove
+        # cloudiness twice, and the old 0.65 c^2 factor was not Reed's formula anyway.
+        sw_net = (1 - Float64(albedo)) * sw_k
+        sens = rho_a * cp_a * Cd * U * (T_s - Ta)
+        qa = 0.622 * e_a / (p_k - 0.378 * e_a)
+        lat = rho_a * Lv * Ce * U * (qsat(p_k, T_s) - qa)
+        # Downward positive: shortwave and longwave enter, the turbulent terms leave.
+        return sw_net + (lw_down - lw_up) - sens - lat
     end
 
     return (tx, ty, heat_flux)

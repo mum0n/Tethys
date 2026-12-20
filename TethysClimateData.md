@@ -16,8 +16,9 @@ abstract: |
   copies of the same sea floor and no record of which one a result used.
   TethysClimateData.jl consolidates that layer for the Tethys ecosystem. It
   owns the acquisition drivers, the provenance manifest with declared URLs,
-  licences, cache paths, and SHA-256 verification, the medallion lakehouse
-  layout, the shared dataset catalog, and the regional environmental cube.
+  licences, cache paths, and SHA-256 provenance where a digest is recorded,
+  the medallion lakehouse layout, the shared dataset catalog, and the
+  regional environmental cube.
   Tethys.jl keeps the geospatial data model, storage backends, coordinate
   reference systems, geometry, and spatial partitioning; TethysClimateData is
   the single provisioning entry point that every other Tethys* project
@@ -83,6 +84,7 @@ TethysClimateData/
 │       ├── bundled_coastline.jl
 │       ├── winds.jl          # Open-Meteo 10 m winds and stress
 │       ├── woa23.jl          # World Ocean Atlas hydrography
+│       ├── regrid_utils.jl   # coordinate extraction helpers
 │       └── boundary.jl       # open-boundary hydrography
 └── test/runtests.jl
 ```
@@ -105,11 +107,12 @@ in `DATA_SOURCES`:
 
 `data_source(key)` returns the declaration, `available_data()` lists the keys,
 `describe_data_sources()` prints the registry, and `fetch_input(key, dir)`
-resolves an input, downloading it when it is absent and verifying its digest
-when one is recorded. A `strict = true` fetch recomputes the SHA-256 and raises
-on a mismatch rather than accepting a partial file. The manifest is the
-machine-readable half of this contract; `data_provenance` writes the
-human-readable record of what a run actually read.
+resolves an input, downloading it when it is absent, and returns the resolved
+cache path. A declared SHA-256 (`DataSource.sha256`) is verified on download;
+no source records one yet. `strict = false` lets the WOA reader return a
+labelled modelled fallback for an unavailable climatology variable. The
+manifest is the machine-readable half of this contract; `data_provenance`
+writes the human-readable record of what a run actually read.
 
 # Lakehouse and catalog
 
@@ -123,8 +126,8 @@ verify_checksum = true
 
 Relative paths resolve against the package directory, so the root is the
 workspace `projects/lakehouse/Tethys` regardless of the caller's working
-directory. Products are organized in the medallion tiers -- raw, processed,
-derived -- expressed through `DatasetEntry.tier`.
+directory. Products are organized in the medallion tiers -- raw, discretized,
+modelled -- shared by the manifest and expressed through `DatasetEntry.tier`.
 
 `TethysDataCatalog` is the product registry persisted at
 `<lakehouse>/catalog.toml`. Each `DatasetEntry` records a key, variables,
@@ -177,8 +180,9 @@ depending on Tethys alone. `default_storage.toml` moved with the storage code.
 # Validation
 
 The TethysClimateData suite covers the storage configuration, the source
-registry, the catalog round trip, and reading a bathymetry grid from a local
-Zarr product, offline. Tethys's own suite was pruned of the moved tests and
+registry, the catalog round trip, the regional cube's coordinate axes and
+provenance, and reading an asymmetric bathymetry grid from a local Zarr
+product, offline. Tethys's own suite was pruned of the moved tests and
 passes independently. Downstream suites (TethysBathy, TethysHabitat,
 TethysPlots, and the project segments of TethysFlow, TethysDrift, TethysPath,
 and TethysBio) run against the new dependency.
@@ -187,11 +191,12 @@ and TethysBio) run against the new dependency.
 
 The split leaves Tethys a pure geospatial foundation and gives data
 provisioning a single owner. Two limitations are worth stating. The manifest
-describes sources, not their contents: a stale cache is caught by checksum
-verification, not by the registry alone. And the lakehouse remains a
-convention enforced by helper functions rather than a database; the catalog is
-the authority, and an artefact written outside it is invisible to the
-ecosystem.
+describes sources, not their contents: a stale cache is caught by validating
+the recorded request against the cached product, and by checksum verification
+where a digest is recorded, not by the registry alone. And the lakehouse
+remains a convention enforced by helper functions rather than a database; the
+catalog is the authority, and an artefact written outside it is invisible to
+the ecosystem.
 
 # References
 

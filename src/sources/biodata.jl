@@ -42,8 +42,9 @@ function raw_path(key::Symbol)
         error("Unknown raw source $(key). Available: $(sort(string.(collect(keys(BIODATA_RAW))))).")
     end
     path = joinpath(raw_data_dir(), name)
-    isfile(path) || error("Raw file missing from this package: $(path). " *
-                          "It is tier-1 data and is expected to be shipped with Tethys.")
+    isfile(path) || error("Raw file missing from the shared Tethys lakehouse: $(path). " *
+                          "It is tier-1 data; restore it from the source archive or stage " *
+                          "it under $(raw_data_dir()).")
     return path
 end
 
@@ -64,10 +65,11 @@ end
 
 Bin irregularly distributed point observations onto a regular grid.
 
-Observations are assigned to the nearest bin centre (`Float64` comparisons, no search on
-sorted axes needed), and a bin's value is the mean of its observations. `counts` is returned
-with the field because an empty bin (0 observations, `missing` value) and a bin with one
-observation both mean "sparse" and must be distinguishable from "zero degrees".
+Observations are assigned to the nearest bin centre on the sorted target axes (found by
+binary search, so the axes need not be uniformly spaced), and a bin's value is the mean of
+its observations. `counts` is returned with the field because an empty bin (0
+observations, `missing` value) and a bin with one observation both mean "sparse" and must
+be distinguishable from "zero degrees".
 
 Time is a first-class axis here, not an afterthought: bottom observations span 1970-2025
 and collapsing them silently into a climatology is the difference between a field and an
@@ -90,18 +92,27 @@ function bin_points(
     issorted(target_lon) && issorted(target_lat) || error(
         "bin_points needs ascending target axes; reverse a descending latitude axis by " *
         "hand rather than having it guessed for you.")
-    lon0, lat0 = Float64(target_lon[1]), Float64(target_lat[1])
-    dlon = Float64(n_lon > 1 ? target_lon[2] - target_lon[1] : 1.0)
-    dlat = Float64(n_lat > 1 ? target_lat[2] - target_lat[1] : 1.0)
+    lon_axis = Float64.(target_lon)
+    lat_axis = Float64.(target_lat)
 
     """Bin index of one coordinate, or `nothing` when it cannot be placed."""
-    function bin_index(v, origin, step, n)
+    function bin_index(v, target::Vector{Float64})
         val = Float64(v)
         # A coordinate that is not a number cannot be placed in a bin. Returning nothing
         # skips it, because clamping a NaN into bin 1 would fabricate a sounding there.
         isfinite(val) || return nothing
-        idx = round(Int, (val - origin) / step) + 1
-        return 1 <= idx <= n ? idx : nothing
+        n = length(target)
+        # A one-point axis has no spacing to read; it keeps the unit half-width the
+        # uniform implementation used.
+        n == 1 && return abs(val - target[1]) <= 0.5 ? 1 : nothing
+        i = searchsortedfirst(target, val)
+        if i == 1
+            return val >= target[1] - 0.5 * (target[2] - target[1]) ? 1 : nothing
+        elseif i > n
+            return val <= target[n] + 0.5 * (target[n] - target[n - 1]) ? n : nothing
+        end
+        lo, hi = target[i - 1], target[i]
+        return (val - lo) <= (hi - val) ? i - 1 : i
     end
 
     if times === nothing
@@ -110,9 +121,9 @@ function bin_points(
         for p in points
             v = getproperty(p, value)
             (ismissing(v) || !isfinite(Float64(v))) && continue
-            i = bin_index(getproperty(p, :lon), lon0, dlon, n_lon)
+            i = bin_index(getproperty(p, :lon), lon_axis)
             i === nothing && continue
-            j = bin_index(getproperty(p, :lat), lat0, dlat, n_lat)
+            j = bin_index(getproperty(p, :lat), lat_axis)
             j === nothing && continue
             sum[i, j] += Float64(v)
             cnt[i, j] += 1
@@ -128,9 +139,10 @@ function bin_points(
         (ismissing(v) || !isfinite(Float64(v))) && continue
         tv = getproperty(p, times)
         (ismissing(tv) || !isfinite(Float64(tv))) && continue
-        i = bin_index(getproperty(p, :lon), lon0, dlon, n_lon)
+        i = bin_index(getproperty(p, :lon), lon_axis)
         i === nothing && continue
-        j = bin_index(getproperty(p, :lat), lat0, dlat, n_lat)
+        j = bin_index(getproperty(p, :lat), lat_axis)
+        j === nothing && continue
         raw_k = searchsortedlast(time_bins, Float64(tv))
         k = max(1, min(raw_k, n_t))
         sum[i, j, k] += Float64(v)
@@ -164,8 +176,12 @@ function _benthic_grid(lon_range, lat_range, target_lon, target_lat, resolution_
 
     res = resolution_deg === nothing ? 1.0 / 12.0 : Float64(resolution_deg)
     res > 0 || error("resolution_deg must be positive, got $(res)")
-    lon = collect(range(Float64(lon_range[1]), Float64(lon_range[2]), step = res))
-    lat = collect(range(Float64(lat_range[1]), Float64(lat_range[2]), step = res))
+    # `ceil` so the last node reaches the upper bound: with `floor` a point inside
+    # the requested bounds but beyond the last centre was silently dropped.
+    lon = collect(range(Float64(lon_range[1]), step = res,
+                        length = ceil(Int, (lon_range[2] - lon_range[1]) / res) + 1))
+    lat = collect(range(Float64(lat_range[1]), step = res,
+                        length = ceil(Int, (lat_range[2] - lat_range[1]) / res) + 1))
     return (lon, lat)
 end
 
@@ -257,6 +273,9 @@ self-describing.
 
 A missing bin is `NaN` in the array *and* zero in the count: an unsampled cell must not be
 readable as a zero-depth or zero-grain-size cell, and only the pair can say which it is.
+
+`time`, when given, is stored verbatim on a dimension whose units are
+`seconds since 1970-01-01T00:00:00Z`: callers must pass epoch seconds, not calendar years.
 """
 function benthic_dataset(
     source_key::Symbol,
@@ -308,7 +327,7 @@ function benthic_dataset(
         "source" => "Tethys tier-1 raw data: $(BIODATA_RAW[source_key])",
         "sha256" => raw_data_digests()[source_key],
         "interpolated" => interpolated,
-        "fields" => sort!(collect(string.(keys(fields)))),
+        "fields" => sort!([string(f.key) for f in fields]),
         "notes" => notes,
     )
     return TethysDataset(vars, Dict{Symbol, TethysArray}(), dims_seen, crs, attrs, nothing,
@@ -384,7 +403,9 @@ end
 function _write_point_table(path::AbstractString, df::DataFrame)
     isempty(df) && error("Refusing to write an empty point table at $(path).")
     mkpath(dirname(path))
-    cols = [c for c in names(df) if c ∉ ("lon", "lat")]
+    # `geometry` is rebuilt from lon/lat below; carrying the source geometry as an extra
+    # column would overwrite it with the input's (possibly WKB) representation.
+    cols = [c for c in names(df) if c ∉ ("lon", "lat", "geometry")]
     out = DataFrame(:geometry => [GeoInterface.Point(lon, lat)
                                   for (lon, lat) in zip(df.lon, df.lat)])
     for c in cols
@@ -554,6 +575,9 @@ end
 Everything needed to reproduce a tier-2 field without re-deriving it: which raw
 file it came from, which QC it passed, which grid it landed on, and which method
 produced it. Written as a JSON sidecar next to the field.
+
+`grid_extent` is `(lon_min, lon_max, lat_min, lat_max)`, the order the wind product
+also records as `requested_domain`.
 """
 struct DiscretizationProvenance
     dataset::Symbol
@@ -666,14 +690,18 @@ function discretize(key::Symbol; lon_range::Tuple{Real, Real},
         isempty(df) && error("No QC-passing observations in the requested domain.")
     end
 
-    # Per-dataset grid: the resolution, converted to degrees per axis.
+    # Per-dataset grid: the resolution, converted to degrees per axis. A degree of
+    # longitude is shorter than a degree of latitude by cos(latitude), so equal metric
+    # spacing needs `res / cos(lat)` degrees of longitude, not `res * cos(lat)`.
     dlat = policy.unit === :km ? res / 110.574 : res
     dlon = policy.unit === :km ? res / (111.320 * cos(deg2rad(0.5 * (lat_range[1] + lat_range[2])))) :
-            res * cos(deg2rad(0.5 * (lat_range[1] + lat_range[2])))
+            res / cos(deg2rad(0.5 * (lat_range[1] + lat_range[2])))
+    # `ceil` so the last node reaches the upper bound: with `floor` a point inside
+    # the requested bounds but beyond the last centre was silently dropped.
     lon = collect(range(Float64(lon_range[1]), step = dlon,
-                        length = floor(Int, (lon_range[2] - lon_range[1]) / dlon) + 1))
+                        length = ceil(Int, (lon_range[2] - lon_range[1]) / dlon) + 1))
     lat = collect(range(Float64(lat_range[1]), step = dlat,
-                        length = floor(Int, (lat_range[2] - lat_range[1]) / dlat) + 1))
+                        length = ceil(Int, (lat_range[2] - lat_range[1]) / dlat) + 1))
 
     # Rows as named tuples for `bin_points`, from the QC-passing DataFrame.
     others = key === :bottom_temperature ? [:z, :yr, :t] : [Symbol(variable)]
@@ -720,7 +748,7 @@ function discretize(key::Symbol; lon_range::Tuple{Real, Real},
     prov = DiscretizationProvenance(
         key, variable, method, basename(raw_path(key)), raw_data_digests()[key],
         report.n_read, report.n_kept, report.dropped, res, policy.unit, n_lon, n_lat,
-        (lat_range..., lon_range...),
+        (lon_range..., lat_range...),
         isempty(finite) ? (NaN, NaN) : (minimum(finite), maximum(finite)),
         isempty(counts) ? NaN : sum(counts) / count(>(0), counts),
         string(now()),
@@ -768,7 +796,9 @@ end
 
 The value column name for a dataset whose rows carry a single measurement.
 """
-_default_variable(key::Symbol) = key === :bottom_temperature ? "t" : "grainsize"
+_default_variable(key::Symbol) =
+    key === :bottom_temperature ? "t" :
+    key === :nwa_bathymetry ? "z" : "grainsize"
 
 """
     ingest_bottom_temperature(; lon_range, lat_range, start_year, end_year,
@@ -793,7 +823,9 @@ function ingest_bottom_temperature(;
            (lat_range[1] .<= df.lat .<= lat_range[2]) .&
            (start_year .<= df.yr .<= end_year)
     if max_depth_m !== nothing
-        keep .&= (df.z .<= Float64(max_depth_m))
+        # A missing depth is not a shallow depth: `coalesce(..., false)` drops the row
+        # rather than letting `missing` propagate into the boolean index (a BoundsError).
+        keep .&= coalesce.(df.z .<= Float64(max_depth_m), false)
     end
     sub = df[keep, names(df)]
     isempty(sub) && error("No bottom-temperature observations fall in the requested domain.")
@@ -847,7 +879,12 @@ anyone having to infer it from a bathymetry product, and it is kept deliberately
 from the NWA soundings: reconciling two soundings of the same shelf is a modelling decision,
 not a loader's, and happens where the model is rather than here.
 
-`max_depth_m`, when given, keeps only observations in water shallower than it.
+The `time` axis is epoch seconds at 1 January of each binned year, matching the
+`seconds since 1970-01-01` units the dimension declares; one slice per year is unchanged.
+
+`max_depth_m`, when given, keeps only observations in water shallower than it. An
+observation with no recorded depth cannot be shown to be shallower, so it is dropped when
+this filter is set rather than treated as depth zero.
 """
 function fetch_bottom_temperature(;
     lon_range::Tuple{Real, Real},
@@ -892,7 +929,10 @@ function fetch_bottom_temperature(;
                          "m (positive down)"),
         ],
         lon, lat,
-        time = Float64.(years),
+        # The time axis is epoch seconds (1 January of each binned year), the unit the
+        # `time` dimension declares. Storing the bare calendar year here would put 1970
+        # under "seconds since 1970" and make every later slice off by decades.
+        time = Float64.([Dates.datetime2unix(DateTime(y, 1, 1)) for y in years]),
         notes = "Observations: $(ingested_path(:bottom_temperature)) (tier: ingested, " *
                 "filtered by bounds only). `z` is bottom depth at the station, binned over " *
                 "all years into a static field. Kept separate from the NWA soundings on " *
@@ -908,11 +948,14 @@ end
 """
     ingest_nwa_bathymetry(; lon_range, lat_range, tag = "") -> String
 
-Stream the raw NWA soundings and write the ones inside the requested bounds.
+Read the tier-1 NWA sounding table (GeoParquet) and write the soundings inside the
+requested bounds to the ingested tier.
 
-The 678 MB file is streamed, so nothing here holds it in memory, and the written table is
-tab-separated `lon lat z` for consistency with the source format. This is the ingested tier
-for the third source: the soundings themselves, filtered by bounds, before any binning.
+The 678 MB source is a GeoParquet point table: `GeoParquet.read` reads it column-wise
+into memory and the bounds filter is a column expression, so nothing is streamed as
+text. The written table is a GeoParquet point table carrying `lon`, `lat`, and each
+sounding's `z` as measured. This is the ingested tier for the third source: the
+soundings themselves, filtered by bounds, before any binning.
 """
 function ingest_nwa_bathymetry(; lon_range::Tuple{Real, Real},
                                lat_range::Tuple{Real, Real}, tag::AbstractString = "")
@@ -920,8 +963,10 @@ function ingest_nwa_bathymetry(; lon_range::Tuple{Real, Real},
     # than a text scan of 700 MB. The sounding's `z` is written as it was measured, with
     # no depth looked up from anywhere else.
     df = raw_points(:nwa_bathymetry)
-    keep = (lon_range[1] .<= df.lon .<= lon_range[2]) .&
-           (lat_range[1] .<= df.lat .<= lat_range[2])
+    lon_lo, lon_hi = minmax(Float64(lon_range[1]), Float64(lon_range[2]))
+    lat_lo, lat_hi = minmax(Float64(lat_range[1]), Float64(lat_range[2]))
+    keep = (lon_lo .<= df.lon .<= lon_hi) .&
+           (lat_lo .<= df.lat .<= lat_hi)
     sub = df[keep, ["lon", "lat", "z"]]
     isempty(sub) && error("None of the NWA soundings fall in the requested domain.")
     return _write_point_table(ingested_path(:nwa_bathymetry, tag), sub)
@@ -971,10 +1016,25 @@ function fetch_substrate_grainsize(;
     verbose && println("  saved gridded product to $(output_path)")
     return ds
 end
-function _fill_isolated_marine_voids!(field::Matrix{Float64}; elevation::Bool = true, passes::Int = 2)
+"""
+    _fill_isolated_marine_voids!(field, counts; elevation = true, passes = 2) -> Int
+
+Fill isolated interior voids in a gridded bathymetry from their surroundings.
+
+A cell is filled only when it is non-finite and **all eight** neighbours are finite
+water (`elevation = true`: elevation below -2 m; `false`: depth above 2 m). Requiring
+every neighbour rather than a majority is what keeps an island from becoming water: a
+void touching land is left as it is. `counts` is updated in place - a filled cell has no
+observations - and the number of filled cells is returned.
+"""
+function _fill_isolated_marine_voids!(field::Matrix{Float64}, counts::Matrix{Int};
+                                      elevation::Bool = true, passes::Int = 2)
     nx, ny = size(field)
-    (nx < 3 || ny < 3) && return field
+    size(counts) == size(field) ||
+        error("field $(size(field)) and counts $(size(counts)) disagree.")
+    (nx < 3 || ny < 3) && return 0
     buf = copy(field)
+    n_filled = 0
     for _ in 1:passes
         changed = false
         @inbounds for j in 2:(ny - 1), i in 2:(nx - 1)
@@ -990,9 +1050,11 @@ function _fill_isolated_marine_voids!(field::Matrix{Float64}; elevation::Bool = 
                     n_wet += 1
                 end
             end
-            if n_wet >= 5
+            if n_wet == 8
                 buf[i, j] = s / n_wet
                 changed = true
+                n_filled += 1
+                counts[i, j] = 0
             else
                 buf[i, j] = field[i, j]
             end
@@ -1000,21 +1062,37 @@ function _fill_isolated_marine_voids!(field::Matrix{Float64}; elevation::Bool = 
         field .= buf
         changed || break
     end
-    return field
+    return n_filled
 end
 
 """
     fetch_nwa_bathymetry(; lon_range, lat_range, resolution_deg = 1/60, elevation = true,
-                          output_path = nothing) -> TethysDataset
+                          output_path = nothing, force = false,
+                          backend = :zarr) -> TethysDataset
 
-Bin the 15-arc-second NWA soundings (`nwa.chs15sec_lon_lat_depth.xyz`) onto a regular grid.
+Bin the 15-arc-second NWA soundings onto a regular grid.
 
-The file is 28 million tab-separated `lon lat depth` lines, which is streamed rather than
-read: nothing here holds it in memory, because 678 MB of ASCII is not a dataset and
-materialising one to read the other is how a simple reader becomes a 20 GB process.
+The observations come from the ingested tier (`ingest_nwa_bathymetry`), which is the
+tier-1 GeoParquet sounding table filtered by bounds. A reversed `lon_range` or
+`lat_range` is normalized with `minmax`, and the axis is extended to cover the upper
+bound so a point inside the request is not dropped for falling past the last centre.
 
-`elevation = true` returns elevation positive-up (the file's own convention) with
-`bottom_depth` derived; `false` returns positive-down metres instead.
+`resolution_deg` defaults to 1/60 degree (one arc-minute), four times coarser on each
+axis than the native 15-arc-second lattice of the soundings: the full domain at 15
+arc-second is about 41.5 million cells. Pass `resolution_deg = 15/3600` for the native
+lattice. The requested resolution and the native one are both recorded in the dataset's
+attributes.
+
+`elevation = true` writes the field as `elevation`, positive up (the soundings' own
+convention); `elevation = false` writes it as `bottom_depth`, positive down. The two are
+sign inverses and only the one named is written.
+
+Isolated interior voids (no sounding in the cell, all eight neighbours water) are filled
+from those neighbours and counted in the `interpolated_cells` attribute; a void touching
+land is never filled.
+
+`output_path`, when given, is reused if it covers the request at the requested
+resolution, unless `force = true`; `backend` is the storage backend used to write it.
 
 Two datums, and they are not the same sea floor. ETOPO 2022 is a global 15 arc-second
 model; these are CHS soundings of the Northwest Atlantic. They will disagree on the shelf
@@ -1032,46 +1110,89 @@ function fetch_nwa_bathymetry(;
     backend::Symbol = :zarr,
 )
     step = Float64(resolution_deg)
-    lon = collect(range(Float64(lon_range[1]), Float64(lon_range[2]), step = step))
-    lat = collect(range(Float64(lat_range[1]), Float64(lat_range[2]), step = step))
+    step > 0 || error("resolution_deg must be positive, got $(resolution_deg).")
+    lon_lo, lon_hi = minmax(Float64(lon_range[1]), Float64(lon_range[2]))
+    lat_lo, lat_hi = minmax(Float64(lat_range[1]), Float64(lat_range[2]))
+    # `ceil` so the last node reaches the upper bound: with `floor` a point inside the
+    # requested bounds but beyond the last centre was silently dropped.
+    lon = collect(range(lon_lo, step = step, length = ceil(Int, (lon_hi - lon_lo) / step) + 1))
+    lat = collect(range(lat_lo, step = step, length = ceil(Int, (lat_hi - lat_lo) / step) + 1))
     n_lon, n_lat = length(lon), length(lat)
-    lon0, lat0 = lon[1], lat[1]
+    field_name = elevation ? :elevation : :bottom_depth
+
+    # `force` and `backend` are honoured, not merely accepted: a cached product that
+    # covers the request at the requested resolution is returned unless `force`, and the
+    # backend is what a rebuilt product is written with.
+    if output_path !== nothing && !force && is_cached(output_path)
+        cached = try
+            load_dataset(output_path)
+        catch
+            nothing   # an unreadable cache is rebuilt below, not trusted
+        end
+        if cached !== nothing && haskey(cached.variables, string(field_name))
+            lons, _ = axis(cached, :lon)
+            lats, _ = axis(cached, :lat)
+            dlon = length(lons) > 1 ? abs(lons[2] - lons[1]) : 0.0
+            dlat = length(lats) > 1 ? abs(lats[2] - lats[1]) : 0.0
+            covers = minimum(lons) <= lon_lo + 0.5 * dlon &&
+                     maximum(lons) >= lon_hi - 0.5 * dlon &&
+                     minimum(lats) <= lat_lo + 0.5 * dlat &&
+                     maximum(lats) >= lat_hi - 0.5 * dlat
+            at_least_as_fine = dlon <= step * 1.0001 && dlat <= step * 1.0001
+            if covers && at_least_as_fine
+                verbose && println("  using cached NWA bathymetry at $(output_path)")
+                return cached
+            end
+        end
+    end
 
     # Ingest first, then grid. The soundings inside the bounds are written once to the
     # ingested tier; gridding them is a separate step so a different resolution does not
-    # mean re-streaming 678 MB.
-    table = ingest_nwa_bathymetry(lon_range = lon_range, lat_range = lat_range)
+    # mean re-reading the 678 MB source.
+    table = ingest_nwa_bathymetry(lon_range = (lon_lo, lon_hi),
+                                  lat_range = (lat_lo, lat_hi))
     points = _read_point_table(table).rows
     verbose && println("  gridding $(length(points)) ingested NWA soundings onto " *
                        "$(n_lon)x$(n_lat)")
 
     # A bin's value is the mean of its soundings. An empty bin is NaN, not zero: zero here
     # would be sea level, which is a real depth and not the same as "nothing sounded".
-    depth_field, depth_cnt = bin_points(points, lon, lat, value = :z)
-    field = map(f -> ismissing(f) ? NaN : Float64(f), depth_field)
-    field = elevation ? field : .-field
-    _fill_isolated_marine_voids!(field; elevation = elevation, passes = 2)
+    z_field, depth_cnt = bin_points(points, lon, lat, value = :z)
+    z = map(f -> ismissing(f) ? NaN : Float64(f), z_field)
+    # The source's `z` is elevation (positive up, the file's own convention), so the
+    # positive-down product is its negation, and only the field matching the request is
+    # written - under the name that matches its sign.
+    field = elevation ? z : .-z
+    n_filled = _fill_isolated_marine_voids!(field, depth_cnt;
+                                           elevation = elevation, passes = 2)
 
-    filled = count(x -> x > 0, depth_cnt)
-    verbose && println("  $(filled) of $(n_lon * n_lat) cells filled, " *
-                       "$(n_lon * n_lat - filled) empty")
+    observed = count(>(0), depth_cnt)
+    verbose && println("  $(observed) of $(n_lon * n_lat) cells observed, " *
+                       "$(n_filled) isolated void(s) interpolated, " *
+                       "$(n_lon * n_lat - observed - n_filled) empty")
 
     ds = benthic_dataset(
         :nwa_bathymetry,
-        # The field is named for the physical variable, `:elevation`, not for the source
-        # key: `bathymetry_arrays` probes `elevation`/`altitude`/`z`/`topo`, so a variable
+        # The field is named for the physical variable, not for the source key:
+        # `bathymetry_arrays` probes `elevation`/`altitude`/`z`/`topo`, so a variable
         # named `nwa_bathymetry` was unreadable by every consumer of `bathymetry_field`,
         # including this package's own documented `source = "scotian_shelf"` example. The
         # source key stays for provenance, in `benthic_dataset`'s first argument and attrs.
-        [BenthicField(:elevation, field, depth_cnt, :lon_lat,
-                      elevation ? "m (elevation, positive up)" : "m (depth, positive down)")],
+        [BenthicField(field_name, field, depth_cnt, :lon_lat,
+                      elevation ? "m (elevation, positive up)" :
+                                  "m (depth, positive down)")],
         lon, lat,
+        interpolated = n_filled > 0,
         notes = "Observations: $(table) (tier: ingested, bounds-filtered soundings). " *
-                "Different vertical datum from ETOPO; they are different products and are " *
-                "not interchangeable.",
+                "$(n_filled) isolated interior void(s) were filled from their eight " *
+                "surrounding water cells. Different vertical datum from ETOPO; they are " *
+                "different products and are not interchangeable.",
     )
+    ds.attrs["resolution_deg"] = step
+    ds.attrs["native_resolution_deg"] = DISCRETIZATION[:nwa_bathymetry].resolution
+    ds.attrs["interpolated_cells"] = n_filled
     output_path === nothing && return ds
-    save_dataset(output_path, ds; overwrite = true)
+    save_dataset(output_path, ds; backend = backend, overwrite = true)
     verbose && println("  saved gridded product to $(output_path)")
     return ds
 end
