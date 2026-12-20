@@ -16,6 +16,64 @@ time series credible interval ribbons.
 # Color scheme resolution (_get_cscheme, _map_color_from_range) and Markov stationary
 # distribution (_stationary_distribution) are shared with leaflet.jl.
 
+# Continuous plotting paths mask non-finite entries, so `missing` in a numeric
+# field is normalized to NaN rather than raising a MethodError.
+_missing_to_nan(v) = (v === missing || v === nothing) ? NaN : v
+
+function _float_array_nan(a)
+    return Float64[_missing_to_nan(v) for v in a]
+end
+
+# Areal-unit containers may be NamedTuples or Dicts; both spellings are accepted.
+function _au_get(au, key::Symbol, default = nothing)
+    if au isa AbstractDict
+        return get(au, key, default)
+    elseif au !== nothing && hasproperty(au, key)
+        return getproperty(au, key)
+    end
+    return default
+end
+
+function _au_first(au, keys)
+    for k in keys
+        v = _au_get(au, k)
+        !isnothing(v) && return v
+    end
+    return nothing
+end
+
+function _normalize_lonlat_axis(v::Symbol, name::AbstractString)
+    v in (:lon, :longitude) && return :lon
+    v in (:lat, :latitude) && return :lat
+    throw(ArgumentError(
+        "$name must be :lon, :longitude, :lat or :latitude; got $(repr(v))."))
+end
+
+# Physical depth magnitude: TethysFlow stores depths as negative elevations,
+# deepest first, so z <= 0 is flipped to positive-downward depth.
+function _depth_metric(z::AbstractVector)
+    zf = _float_array_nan(z)
+    finite = filter(isfinite, zf)
+    isempty(finite) && return zf
+    if all(v -> v <= 0.0, finite)
+        return abs.(zf)
+    elseif all(v -> v >= 0.0, finite)
+        return zf
+    end
+    throw(ArgumentError(
+        "Depth coordinates mix positive and negative values: $(zf). " *
+        "Use one sign convention (elevation <= 0 or depth >= 0)."
+    ))
+end
+
+# Ascending positive-downward depth plus the permutation from sorted position
+# to stored index, so level 1 is always the shallowest stored level.
+function _sorted_depth_axis(z::AbstractVector)
+    metric = _depth_metric(z)
+    order = sortperm(metric)
+    return metric[order], order
+end
+
 """
     _resolve_static_aspect_ratio(ys; is_geo = nothing, au = nothing, aspect_ratio = nothing)
 
@@ -43,7 +101,7 @@ function _resolve_static_aspect_ratio(
         false
     end
     if geo_flag
-        finite_ys = Float64[y for y in ys if isfinite(y)]
+        finite_ys = Float64[y for y in ys if isfinite(_missing_to_nan(y))]
         if !isempty(finite_ys)
             c = cosd(mean(finite_ys))
             if c > 1e-3
@@ -80,13 +138,10 @@ end
 # =============================================================================
 
 """
-    _choropleth_impl(polygons, values; cmap=:viridis, vmin=nothing, vmax=nothing,
-                     clims=nothing, center_zero=false, show_colorbar=true,
-                     title="", border_color=:black, border_alpha=0.6,
-                     lw=0.4, closed=true, theme_kwargs=NamedTuple(),
-                     colorbar_label=nothing, kwargs...)
+    _nice_scale_length(target::Real) -> Float64
 
-Internal rendering function generating a static polygon choropleth figure using Plots.jl.
+Rounds `target` to the nearest 1, 2, or 5 times a power of ten, for scale-bar
+and axis lengths. Non-finite or non-positive targets return `1.0`.
 """
 function _nice_scale_length(target::Real)::Float64
     t = Float64(target)
@@ -271,8 +326,9 @@ function _choropleth_categorical_impl(
 
     all_ys = Float64[]
     for poly in polygons, pt in poly
-        if length(pt) >= 2 && isfinite(pt[2])
-            push!(all_ys, Float64(pt[2]))
+        if length(pt) >= 2
+            y = _missing_to_nan(pt[2])
+            isfinite(y) && push!(all_ys, Float64(y))
         end
     end
     eff_aspect = _resolve_static_aspect_ratio(
@@ -328,6 +384,18 @@ function _choropleth_categorical_impl(
     return p
 end
 
+"""
+    _choropleth_impl(polygons, values; cmap=:viridis, vmin=nothing, vmax=nothing,
+                     clims=nothing, center_zero=false, show_colorbar=true,
+                     title="", border_color=:black, border_alpha=0.6,
+                     lw=0.4, closed=true, theme_kwargs=NamedTuple(),
+                     colorbar_label=nothing, kwargs...)
+
+Internal rendering function generating a static polygon choropleth figure using Plots.jl.
+Dispatches to the categorical renderer when `values` is non-numeric (or
+`categorical = true`), otherwise prepares the continuous field through
+`_prepare_continuous_field`.
+"""
 function _choropleth_impl(
     polygons,
     values;
@@ -384,8 +452,10 @@ function _choropleth_impl(
         ))
     end
 
-    if !isnothing(values_sd) && uncertainty_mode == :side_by_side
-        _prepare_uncertainty_alphas(values_sd, n)
+    sd_values = isnothing(values_sd) ? nothing : _float_array_nan(values_sd)
+
+    if !isnothing(sd_values) && uncertainty_mode == :side_by_side
+        _prepare_uncertainty_alphas(sd_values, n)
         p_main = _choropleth_impl(
             polygons, values;
             cmap = cmap, vmin = vmin, vmax = vmax, clims = clims,
@@ -412,19 +482,20 @@ function _choropleth_impl(
     end
 
     field = _prepare_continuous_field(
-        values; clims = clims, vmin = vmin, vmax = vmax,
+        _float_array_nan(values); clims = clims, vmin = vmin, vmax = vmax,
         center_zero = center_zero, scale = scale
     )
     work_vals = field.work_vals
     mask = field.mask
     vmin_w, vmax_w = field.vmin, field.vmax
 
-    sd_info = _prepare_uncertainty_alphas(values_sd, n; min_alpha = 0.25, max_alpha = 0.95)
+    sd_info = _prepare_uncertainty_alphas(sd_values, n; min_alpha = 0.25, max_alpha = 0.95)
 
     all_ys = Float64[]
     for poly in polygons, pt in poly
-        if length(pt) >= 2 && isfinite(pt[2])
-            push!(all_ys, Float64(pt[2]))
+        if length(pt) >= 2
+            y = _missing_to_nan(pt[2])
+            isfinite(y) && push!(all_ys, Float64(y))
         end
     end
     eff_aspect = _resolve_static_aspect_ratio(
@@ -582,14 +653,21 @@ end
 
 """
     plot_spatial_surface(coords, values; grid_res=150, ext_factor=0.05,
-                         cmap=:viridis, show_points=true, show_contours=false,
+                         length_scale=nothing, cmap=:viridis, show_points=true,
+                         show_contours=false,
                          title="Continuous Spatial Random Field",
                          colorbar_title=nothing, polygons=nothing,
                          point_color=:white, point_size=2.5, point_alpha=0.6,
-                         clims=nothing, theme_kwargs=NamedTuple(), kwargs...)
+                         clims=nothing, is_geo=nothing, aspect_ratio=nothing,
+                         theme_kwargs=NamedTuple(), kwargs...)
 
 Renders a smooth continuous random surface over the spatial domain as a high-resolution
 heatmap, with optional contour lines, boundary polygon overlays, and observation markers.
+
+`length_scale` sets the Matérn correlation length of the surface reconstruction (auto
+estimated when `nothing`); `is_geo` declares whether coordinates are longitudes and
+latitudes, and `aspect_ratio` overrides the resulting axis aspect (default `:equal`, or
+`1 / cosd(mean_lat)` for geographic coordinates).
 """
 function plot_spatial_surface(
     coords::AbstractMatrix{<:Real},
@@ -613,7 +691,7 @@ function plot_spatial_surface(
     kwargs...
 )
     c_mat = Matrix{Float64}(coords)
-    v_vec = vec(collect(Float64, values))
+    v_vec = vec(_float_array_nan(values))
 
     recon = reconstruct_spatial_surface(
         c_mat, v_vec;
@@ -651,7 +729,9 @@ function plot_spatial_surface(
     )
 
     if show_contours
-        Plots.contour!(p, grid_x, grid_y, Z', color = :black, alpha = 0.35, lw = 0.6)
+        # GR.contour expects size(z) == (length(x), length(y)), the opposite of
+        # heatmap; Z already has that orientation from reconstruct_spatial_surface.
+        Plots.contour!(p, grid_x, grid_y, Z, color = :black, alpha = 0.35, lw = 0.6)
     end
 
     if !isnothing(polygons)
@@ -763,7 +843,9 @@ function spatial_graph_plot(
     kwargs...
 )
     # If first argument is vector of polygons and centroids is in kwargs
-    if !isempty(centroids) && (centroids[1] isa AbstractVector) && length(centroids[1]) > 2 && haskey(kwargs, :centroids)
+    if !isnothing(centroids) && !isempty(centroids) &&
+       (centroids[1] isa AbstractVector) && length(centroids[1]) > 2 &&
+       haskey(kwargs, :centroids)
         actual_polys = centroids
         actual_cents = kwargs[:centroids]
         filtered_kwargs = pairs(Base.structdiff((; kwargs...), (; centroids = nothing)))
@@ -882,14 +964,16 @@ function spatial_graph_plot(;
         if mode == :leaflet || mode == :html
             return leaflet_spatial_graph(au; pts = pts, title = title, kwargs...)
         end
-        polygons = hasproperty(au, :polygons) ? au.polygons :
-            (haskey(au, :polygons) ? au[:polygons] : nothing)
-        centroids = hasproperty(au, :centroids) ? au.centroids :
-            (haskey(au, :centroids) ? au[:centroids] : nothing)
-        g = hasproperty(au, :graph) ? au.graph :
-            (haskey(au, :graph) ? au[:graph] : nothing)
-        hull = hasproperty(au, :hull_coords) ? au.hull_coords :
-            (haskey(au, :hull_coords) ? au[:hull_coords] : nothing)
+        polygons = _au_first(au, (:polygons_lonlat, :polygons, :polygons_km))
+        centroids = _au_first(au, (:centroids_lonlat, :centroids, :centroids_km))
+        g = _au_get(au, :graph)
+        hull = _au_get(au, :hull_coords)
+        if isnothing(polygons) && isnothing(centroids)
+            throw(ArgumentError(
+                "Could not extract polygons or centroids from au " *
+                "($(typeof(au))). Expected a NamedTuple, Dict, or object with " *
+                ":polygons[_lonlat]/:centroids[_lonlat] fields."))
+        end
         return spatial_graph_plot(
             centroids, g;
             polygons = polygons,
@@ -920,30 +1004,50 @@ function plot_partition(
 end
 
 """
-    plot_kde_simple(s_coord_tuple; grid_res=600, title="Spatial Intensity (KDE)")
-    plot_kde_simple(df::DataFrame; x=nothing, y=nothing, grid_res=600, title="Spatial Intensity (KDE)")
+    plot_kde_simple(s_coord_tuple; grid_res=150, title="Spatial Intensity (KDE)")
+    plot_kde_simple(df::DataFrame; x=nothing, y=nothing, grid_res=150,
+                    title="Spatial Intensity (KDE)")
 
 Generates a 2D intensity heatmap of spatial observation locations using Gaussian kernel
 density evaluation.
+
+Bandwidths follow Silverman's rule, `h = 1.06 * std * n^(-1/5)`, floored at 5% of the
+corresponding data span. A degenerate axis (single point or zero variance) borrows the
+other axis' span, or a unit window, so the density remains finite.
 """
 function plot_kde_simple(
     s_coord_tuple;
     grid_res::Int = 150,
     title::String = "Spatial Intensity (KDE)"
 )
-    xs = [Float64(p[1]) for p in s_coord_tuple]
-    ys = [Float64(p[2]) for p in s_coord_tuple]
+    xs = Float64[_missing_to_nan(p[1]) for p in s_coord_tuple]
+    ys = Float64[_missing_to_nan(p[2]) for p in s_coord_tuple]
     n_pts = length(xs)
 
-    dx = max(maximum(xs) - minimum(xs), 1e-6)
-    dy = max(maximum(ys) - minimum(ys), 1e-6)
+    n_pts == 0 && throw(ArgumentError(
+        "plot_kde_simple requires at least one coordinate pair."))
+    grid_res >= 2 || throw(ArgumentError(
+        "grid_res must be at least 2, got $grid_res."))
+    (all(isfinite, xs) && all(isfinite, ys)) || throw(ArgumentError(
+        "plot_kde_simple requires finite coordinates; got $(count(!isfinite, xs)) " *
+        "non-finite x and $(count(!isfinite, ys)) non-finite y values."))
+
+    span_x = maximum(xs) - minimum(xs)
+    span_y = maximum(ys) - minimum(ys)
+    # Degenerate axes borrow the other axis' span (or a unit window) so the
+    # Gaussian bandwidth is finite and positive instead of NaN or zero.
+    win_x = span_x > 0 ? span_x : (span_y > 0 ? span_y : 1.0)
+    win_y = span_y > 0 ? span_y : (span_x > 0 ? span_x : 1.0)
+
     h_x = 1.06 * std(xs) * n_pts^(-0.2)
     h_y = 1.06 * std(ys) * n_pts^(-0.2)
-    h_x = max(h_x, 0.05 * dx)
-    h_y = max(h_y, 0.05 * dy)
+    h_x = isfinite(h_x) ? max(h_x, 0.05 * win_x) : 0.05 * win_x
+    h_y = isfinite(h_y) ? max(h_y, 0.05 * win_y) : 0.05 * win_y
 
-    gx = range(minimum(xs) - 0.1 * dx, maximum(xs) + 0.1 * dx, length = grid_res)
-    gy = range(minimum(ys) - 0.1 * dy, maximum(ys) + 0.1 * dy, length = grid_res)
+    gx = range(minimum(xs) - 0.1 * win_x, maximum(xs) + 0.1 * win_x,
+               length = grid_res)
+    gy = range(minimum(ys) - 0.1 * win_y, maximum(ys) + 0.1 * win_y,
+               length = grid_res)
 
     dens = zeros(Float64, length(gx), length(gy))
     inv_2h2_x = 1.0 / (2.0 * h_x^2)
@@ -1006,8 +1110,8 @@ function render_paths!(
     lw::Real = 1.0,
     markersize::Real = 2.0
 )
-    poly_list = if !isnothing(au) && hasproperty(au, :polygons)
-        au.polygons
+    poly_list = if !isnothing(au)
+        _au_first(au, (:polygons_lonlat, :polygons, :polygons_km))
     elseif !isnothing(polygons)
         polygons
     else
@@ -1030,8 +1134,8 @@ function render_paths!(
         end
     end
 
-    cents = if !isnothing(au) && hasproperty(au, :centroids)
-        au.centroids
+    cents = if !isnothing(au)
+        _au_first(au, (:centroids_lonlat, :centroids, :centroids_km))
     elseif !isnothing(centroids)
         centroids
     else
@@ -1140,9 +1244,16 @@ function map_point_occupancy(
     return p
 end
 
+"""
+    map_individual_occupancy(tracts, id::Integer, step::Integer, au_context)
+
+Highlights the spatial unit occupied by individual `id` at `step`, where
+`tracts[id, step]` is the unit index and `au_context` supplies `:polygons` and
+`:centroids` (NamedTuple or Dict, including the `*_lonlat` spellings).
+"""
 function map_individual_occupancy(tracts, id::Integer, step::Integer, au_context)
-    polys = get(au_context, :polygons, nothing)
-    cents = get(au_context, :centroids, nothing)
+    polys = _au_first(au_context, (:polygons_lonlat, :polygons, :polygons_km))
+    cents = _au_first(au_context, (:centroids_lonlat, :centroids, :centroids_km))
     unit_idx = tracts[id, step]
     return map_point_occupancy(
         polys, cents, unit_idx, step;
@@ -1265,8 +1376,9 @@ function plot_hsi_choropleth(
         )
     end
 
-    if show_hull && hasproperty(au, :hull_coords) && !isnothing(au.hull_coords)
-        bx, by = poly_xy(au.hull_coords)
+    hull = _au_get(au, :hull_coords)
+    if show_hull && !isnothing(hull)
+        bx, by = poly_xy(hull)
         if !isempty(bx)
             Plots.plot!(p, bx, by, color = :black, lw = 1.5, ls = :dash, label = nothing)
         end
@@ -1406,15 +1518,24 @@ function plot_advection_arrows(
     vx = zeros(Float64, S)
     vy = zeros(Float64, S)
 
-    if !isnothing(hsi) && hasproperty(au, :W) && !isnothing(au.W)
-        W = au.W
-        rows = SparseArrays.rowvals(W)
-        vals = SparseArrays.nonzeros(W)
+    W = _au_get(au, :W)
+    if !isnothing(hsi) && !isnothing(W)
+        size(W, 1) == S && size(W, 2) == S || throw(DimensionMismatch(
+            "W is $(size(W)) but there are $S spatial units."
+        ))
+        length(hsi) == S || throw(DimensionMismatch(
+            "length(hsi) ($(length(hsi))) must match the number of spatial units ($S)."
+        ))
+        # W is a weight matrix with w_ij at row i, column j. A CSC matrix
+        # iterates columns, so transpose it to iterate rows of W.
+        Wt = SparseArrays.permutedims(W)
+        rows = SparseArrays.rowvals(Wt)
+        vals = SparseArrays.nonzeros(Wt)
         hsi_vec = Float64.(hsi)
 
         for i in 1:S
             ci = cents[i]
-            for j_idx in SparseArrays.nzrange(W, i)
+            for j_idx in SparseArrays.nzrange(Wt, i)
                 j = rows[j_idx]
                 i == j && continue
                 cj = cents[j]
@@ -1427,8 +1548,13 @@ function plot_advection_arrows(
                         vals[j_idx] * exp(dh)
                     elseif relationship == :logistic
                         vals[j_idx] / (1.0 + exp(-4.0 * dh))
-                    else
+                    elseif relationship == :linear
                         vals[j_idx] * dh
+                    else
+                        throw(ArgumentError(
+                            "relationship must be :exponential, :logistic or :linear; " *
+                            "got $(repr(relationship))."
+                        ))
                     end
                     vx[i] += weight * (dx / dist)
                     vy[i] += weight * (dy / dist)
@@ -1482,29 +1608,32 @@ function plot_advection_arrows(
     end
 
     speeds = sqrt.(vx.^2 .+ vy.^2)
-    max_sp = maximum(speeds)
+    max_sp = isempty(speeds) ? 0.0 : maximum(speeds)
+
+    if min_speed_quantile < 0.0 || min_speed_quantile > 1.0
+        throw(ArgumentError(
+            "min_speed_quantile must reside within [0.0, 1.0], got $(min_speed_quantile)"
+        ))
+    end
 
     if max_sp > 1e-12
-        dists = Float64[]
-        for i in 1:min(S, 20)
-            ci = cents[i]
-            nn_d = minimum([
-                sqrt((cj[1] - ci[1])^2 + (cj[2] - ci[2])^2)
-                for (j, cj) in enumerate(cents) if j != i
-            ])
-            push!(dists, nn_d)
+        avg_spacing = if S > 1
+            dists = Float64[]
+            for i in 1:min(S, 20)
+                ci = cents[i]
+                nn_d = minimum([
+                    sqrt((cj[1] - ci[1])^2 + (cj[2] - ci[2])^2)
+                    for (j, cj) in enumerate(cents) if j != i
+                ])
+                push!(dists, nn_d)
+            end
+            isempty(dists) ? 10.0 : mean(dists)
+        else
+            1.0
         end
-        avg_spacing = !isempty(dists) ? mean(dists) : 10.0
         target_max_arrow = avg_spacing * 0.75 * arrow_scale
         scale_fac = target_max_arrow / max_sp
-
-        if min_speed_quantile < 0.0 || min_speed_quantile > 1.0
-            throw(ArgumentError(
-                "min_speed_quantile must reside within [0.0, 1.0], got $(min_speed_quantile)"
-            ))
-        end
-        q_val = min(Float64(min_speed_quantile), 0.5)
-        speed_cutoff = quantile(speeds, q_val)
+        speed_cutoff = quantile(speeds, Float64(min_speed_quantile))
 
         xs_arr = Float64[]
         ys_arr = Float64[]
@@ -1559,11 +1688,13 @@ function plot_advection_arrows(
 )
     polys = extract_polygons(au)
     cents = haskey(kwargs, :centroids) ? kwargs[:centroids] : extract_centroids(au)
+    plot_kwargs = pairs(Base.structdiff((; kwargs...), (; centroids = nothing)))
     S = length(cents)
     @assert length(vx) == S && length(vy) == S "length(vx) and length(vy) must equal length(centroids) ($S)"
 
     p_base = if background == :polygons
-        p_b = Plots.plot(aspect_ratio = :equal, title = title, legend = false; kwargs...)
+        p_b = Plots.plot(aspect_ratio = :equal, title = title, legend = false;
+                         plot_kwargs...)
         for poly in polys
             if length(poly) > 2
                 xs, ys = poly_xy(poly)
@@ -1579,22 +1710,27 @@ function plot_advection_arrows(
         end
         p_b
     else
-        Plots.plot(aspect_ratio = :equal, title = title, legend = false; kwargs...)
+        Plots.plot(aspect_ratio = :equal, title = title, legend = false;
+                   plot_kwargs...)
     end
 
     speeds = sqrt.(vx.^2 .+ vy.^2)
-    max_sp = maximum(speeds)
+    max_sp = isempty(speeds) ? 0.0 : maximum(speeds)
     if max_sp > 1e-12
-        dists = Float64[]
-        for i in 1:min(S, 20)
-            ci = cents[i]
-            nn_d = minimum([
-                sqrt((cj[1] - ci[1])^2 + (cj[2] - ci[2])^2)
-                for (j, cj) in enumerate(cents) if j != i
-            ])
-            push!(dists, nn_d)
+        avg_spacing = if S > 1
+            dists = Float64[]
+            for i in 1:min(S, 20)
+                ci = cents[i]
+                nn_d = minimum([
+                    sqrt((cj[1] - ci[1])^2 + (cj[2] - ci[2])^2)
+                    for (j, cj) in enumerate(cents) if j != i
+                ])
+                push!(dists, nn_d)
+            end
+            isempty(dists) ? 10.0 : mean(dists)
+        else
+            1.0
         end
-        avg_spacing = !isempty(dists) ? mean(dists) : 10.0
         target_max_arrow = avg_spacing * 0.75 * arrow_scale
         scale_fac = target_max_arrow / max_sp
 
@@ -1632,6 +1768,10 @@ end
 Generates multi-panel hydrographic stratification diagnostics, visualizing the
 squared Brunt-Väisälä buoyancy frequency (\$N^2\$), practical salinity (\$S\$), and
 representative vertical water-column profiles across depth levels.
+
+`depth_level` indexes water-column levels from the shallowest (1) to the deepest.
+Stored levels are reordered accordingly, and negative elevations (TethysFlow's
+deepest-first convention) are normalized to positive downward depth for display.
 """
 function plot_hydrodynamic_stratification(
     hydro_data::NamedTuple,
@@ -1650,20 +1790,31 @@ function plot_hydrodynamic_stratification(
         )
     end
 
-    z_coords = hasproperty(hydro_data, :depth_levels) ?
+    n2_mat = hydro_data.N2
+    sal_mat = hydro_data.salinity
+
+    z_raw = hasproperty(hydro_data, :depth_levels) ?
         collect(Float64, hydro_data.depth_levels) : [0.0]
+    z_coords, z_order = _sorted_depth_axis(z_raw)
     n_z = length(z_coords)
 
     if depth_level < 1 || depth_level > n_z
         throw(BoundsError(z_coords, depth_level))
     end
+    stored_level = z_order[depth_level]
     z_val = z_coords[depth_level]
 
-    n2_mat = hydro_data.N2
-    sal_mat = hydro_data.salinity
+    if ndims(n2_mat) >= 2 && size(n2_mat, 2) != n_z
+        throw(DimensionMismatch(
+            "N2 has $(size(n2_mat, 2)) depth levels but depth_levels has $n_z."))
+    end
+    if ndims(sal_mat) >= 2 && size(sal_mat, 2) != n_z
+        throw(DimensionMismatch(
+            "salinity has $(size(sal_mat, 2)) depth levels but depth_levels has $n_z."))
+    end
 
-    n2_slice = ndims(n2_mat) >= 2 ? vec(n2_mat[:, depth_level]) : vec(n2_mat)
-    sal_slice = ndims(sal_mat) >= 2 ? vec(sal_mat[:, depth_level]) : vec(sal_mat)
+    n2_slice = ndims(n2_mat) >= 2 ? vec(n2_mat[:, stored_level]) : vec(n2_mat)
+    sal_slice = ndims(sal_mat) >= 2 ? vec(sal_mat[:, stored_level]) : vec(sal_mat)
 
     p_a = plot_hexagonal_field(
         n2_slice, au;
@@ -1688,8 +1839,8 @@ function plot_hydrodynamic_stratification(
     )
 
     if ndims(n2_mat) >= 2 && n_z > 1
-        mean_n2 = [Statistics.mean(filter(!isnan, n2_mat[:, k])) for k in 1:n_z]
-        mean_sal = [Statistics.mean(filter(!isnan, sal_mat[:, k])) for k in 1:n_z]
+        mean_n2 = [Statistics.mean(filter(!isnan, n2_mat[:, k])) for k in z_order]
+        mean_sal = [Statistics.mean(filter(!isnan, sal_mat[:, k])) for k in z_order]
 
         Plots.plot!(
             p_c, mean_n2 .* 1e4, z_coords,
@@ -1722,6 +1873,9 @@ end
 
 Visualizes turbulent vertical eddy diffusivity \$\\kappa_v\$ (\$m^2/s\$) and eddy viscosity
 \$\\nu_v\$ (\$m^2/s\$) across hexagonal units and vertical water-column profiles.
+
+`depth_level` indexes water-column levels from the shallowest (1) to the deepest;
+negative elevations are normalized to positive downward depth for display.
 """
 function plot_hydrodynamic_diffusion(
     hydro_data::NamedTuple,
@@ -1740,20 +1894,31 @@ function plot_hydrodynamic_diffusion(
         )
     end
 
-    z_coords = hasproperty(hydro_data, :depth_levels) ?
+    kv_mat = hydro_data.kappa_v
+    nv_mat = hydro_data.nu_v
+
+    z_raw = hasproperty(hydro_data, :depth_levels) ?
         collect(Float64, hydro_data.depth_levels) : [0.0]
+    z_coords, z_order = _sorted_depth_axis(z_raw)
     n_z = length(z_coords)
 
     if depth_level < 1 || depth_level > n_z
         throw(BoundsError(z_coords, depth_level))
     end
+    stored_level = z_order[depth_level]
     z_val = z_coords[depth_level]
 
-    kv_mat = hydro_data.kappa_v
-    nv_mat = hydro_data.nu_v
+    if ndims(kv_mat) >= 2 && size(kv_mat, 2) != n_z
+        throw(DimensionMismatch(
+            "kappa_v has $(size(kv_mat, 2)) depth levels but depth_levels has $n_z."))
+    end
+    if ndims(nv_mat) >= 2 && size(nv_mat, 2) != n_z
+        throw(DimensionMismatch(
+            "nu_v has $(size(nv_mat, 2)) depth levels but depth_levels has $n_z."))
+    end
 
-    kv_slice = ndims(kv_mat) >= 2 ? vec(kv_mat[:, depth_level]) : vec(kv_mat)
-    nv_slice = ndims(nv_mat) >= 2 ? vec(nv_mat[:, depth_level]) : vec(nv_mat)
+    kv_slice = ndims(kv_mat) >= 2 ? vec(kv_mat[:, stored_level]) : vec(kv_mat)
+    nv_slice = ndims(nv_mat) >= 2 ? vec(nv_mat[:, stored_level]) : vec(nv_mat)
 
     p_a = plot_hexagonal_field(
         kv_slice, au;
@@ -1780,11 +1945,11 @@ function plot_hydrodynamic_diffusion(
     if ndims(kv_mat) >= 2 && n_z > 1
         mean_kv = [
             Statistics.mean(filter(x -> !isnan(x) && x > 0, kv_mat[:, k]))
-            for k in 1:n_z
+            for k in z_order
         ]
         mean_nv = [
             Statistics.mean(filter(x -> !isnan(x) && x > 0, nv_mat[:, k]))
-            for k in 1:n_z
+            for k in z_order
         ]
 
         Plots.plot!(
@@ -1815,11 +1980,19 @@ end
 
 """
     plot_hydrodynamic_section(hydro_data, au; var=:temperature, coordinate=:lon,
-                              slice_val=nothing, tolerance=nothing, cmap=nothing,
-                              title=nothing, kwargs...)
+                              along=nothing, z_coords=nothing, slice_val=nothing,
+                              tolerance=nothing, cmap=nothing, title=nothing,
+                              kwargs...)
 
 Renders a 2D vertical hydrographic cross-section (depth \$z\$ versus horizontal position)
 along a transect corridor, overlaid with seafloor bathymetry bedrock masking.
+
+`coordinate` names the axis held fixed at `slice_val` (default: the median coordinate);
+`along` instead names the axis the section runs along and overrides `coordinate`.
+Stations within `tolerance` of the target coordinate are aggregated, and when none
+match, the nearest station is used. `z_coords` gives the field's depth coordinates and
+is required for multi-level fields when `hydro_data` declares neither `:depth_levels`
+nor `:depths_vec`.
 """
 function plot_hydrodynamic_section(
     hydro_data::NamedTuple,
@@ -1838,11 +2011,15 @@ function plot_hydrodynamic_section(
     lons = [Float64(c[1]) for c in cents]
     lats = [Float64(c[2]) for c in cents]
 
-    eff_coord = !isnothing(along) ? ((along == :lon || along == :longitude) ? :lat : :lon) : coordinate
-    varying_coord = eff_coord == :lon ? :lat : :lon
-    fixed = eff_coord == :lon ? lons : lats
-    varying = eff_coord == :lon ? lats : lons
-    along_label = eff_coord == :lon ? "Latitude (°N)" : "Longitude (°E)"
+    fixed_coord = if isnothing(along)
+        _normalize_lonlat_axis(coordinate, "coordinate")
+    else
+        _normalize_lonlat_axis(along, "along") == :lon ? :lat : :lon
+    end
+    varying_coord = fixed_coord == :lon ? :lat : :lon
+    fixed = fixed_coord == :lon ? lons : lats
+    varying = fixed_coord == :lon ? lats : lons
+    along_label = fixed_coord == :lon ? "Latitude (°N)" : "Longitude (°E)"
 
     target_val = !isnothing(slice_val) ? Float64(slice_val) : Statistics.median(fixed)
 
@@ -1872,9 +2049,12 @@ function plot_hydrodynamic_section(
     elseif hasproperty(hydro_data, :depths_vec)
         collect(Float64, hydro_data.depths_vec)
     elseif ndims(field_mat) >= 2
-        collect(Float64, range(0.0, 500.0, length = size(field_mat, 2)))
+        throw(ArgumentError(
+            "$(var) has $(size(field_mat, 2)) depth levels but hydro_data declares no " *
+            ":depth_levels or :depths_vec; pass z_coords explicitly."
+        ))
     else
-        [0.0, 50.0, 100.0, 200.0]
+        [0.0]
     end
     n_z = length(z_coords_vec)
 
@@ -1889,11 +2069,9 @@ function plot_hydrodynamic_section(
         ))
     end
 
-    # Normalize negative elevation convention (e.g. Oceananigans z <= 0) to positive downward depth
-    finite_z = filter(isfinite, z_coords_vec)
-    if !isempty(finite_z) && all(z -> z <= 0.0, finite_z)
-        z_coords_vec = abs.(z_coords_vec)
-    end
+    # Normalize negative elevation convention (e.g. Oceananigans z <= 0) to
+    # positive downward depth, then order shallow to deep.
+    z_coords_vec = _depth_metric(z_coords_vec)
     z_perm = sortperm(z_coords_vec)
     z_coords_vec = z_coords_vec[z_perm]
 
@@ -1905,10 +2083,7 @@ function plot_hydrodynamic_section(
         nothing
     end
     if !isnothing(seafloor_raw)
-        finite_sf = filter(isfinite, seafloor_raw)
-        if !isempty(finite_sf) && all(z -> z <= 0.0, finite_sf)
-            seafloor_raw = abs.(seafloor_raw)
-        end
+        seafloor_raw = _depth_metric(seafloor_raw)
     end
 
     # Aggregate stations sharing duplicate varying coordinates so heatmap x_coords are strictly increasing
@@ -1967,7 +2142,8 @@ function plot_hydrodynamic_section(
     end
 
     fig_title = !isnothing(title) ? title :
-        "Vertical Transect: $var along $(varying_coord) at $(eff_coord)=$(round(target_val, digits=2))"
+        "Vertical Transect: $var along $(varying_coord) at " *
+        "$(fixed_coord)=$(round(target_val, digits=2))"
 
     p = Plots.heatmap(
         x_coords, z_coords_vec, sec_data';
@@ -2019,9 +2195,9 @@ function timeseries_ci(
     theme_kwargs = NamedTuple(),
     kwargs...
 )
-    meanv = collect(Float64, mean)
-    lowv = collect(Float64, lower)
-    upv = collect(Float64, upper)
+    meanv = _float_array_nan(mean)
+    lowv = _float_array_nan(lower)
+    upv = _float_array_nan(upper)
 
     n = length(meanv)
     if n == 0
@@ -2071,8 +2247,8 @@ function timeseries_ci(
         title = title,
         xlabel = xlabel,
         ylabel = ylabel;
-        kwargs...,
-        theme_kwargs...
+        theme_kwargs...,
+        kwargs...
     )
 end
 
@@ -2080,9 +2256,11 @@ end
     save_plot(p::Union{Plots.Plot, LeafletMap}, path::AbstractString; fmt=nothing, dpi::Integer=150)
 
 Saves plot `p` (either a `Plots.Plot` figure or an interactive `LeafletMap` HTML document)
-to file path `path`. Creates parent directories automatically if needed. When `fmt` is
-specified and `path` already ends with a known graphics extension, that extension is
-replaced rather than appended.
+to file path `path`, creating parent directories as needed, and returns the written path.
+When `fmt` is specified and `path` already ends with a known graphics extension, that
+extension is replaced rather than appended. A `LeafletMap` is always written as HTML, so
+any other `fmt` is an error. `dpi` sets the raster resolution of `Plots` output for
+backends that honour it (e.g. GR) without permanently changing the figure.
 """
 function save_plot(
     p::Union{Plots.Plot, LeafletMap},
@@ -2090,28 +2268,45 @@ function save_plot(
     fmt = nothing,
     dpi::Integer = 150
 )
+    dpi > 0 || throw(ArgumentError("dpi must be positive, got $dpi."))
+    known_exts = (".png", ".pdf", ".svg", ".eps", ".ps", ".html", ".htm", ".jpg", ".jpeg")
+
     if p isa LeafletMap
-        return save_html(p, path)
+        if isnothing(fmt)
+            return save_html(p, path)
+        end
+        ext = "." * lowercase(string(lstrip(string(fmt), '.')))
+        ext in (".html", ".htm") || throw(ArgumentError(
+            "LeafletMap can only be saved as HTML, got fmt=$(repr(fmt))."))
+        stem, cur_ext = splitext(String(path))
+        out_path = lowercase(cur_ext) in known_exts ? stem * ext : String(path)
+        endswith(lowercase(out_path), ext) || (out_path *= ext)
+        return save_html(p, out_path)
     end
+
     dir = dirname(path)
     if !isempty(dir)
-        try
-            isdir(dir) || mkpath(dir)
-        catch
-        end
+        isdir(dir) || mkpath(dir)
     end
     out_path = String(path)
     if !isnothing(fmt)
         ext = "." * lowercase(string(lstrip(string(fmt), '.')))
         stem, cur_ext = splitext(out_path)
-        known_exts = (".png", ".pdf", ".svg", ".eps", ".ps", ".html", ".jpg", ".jpeg")
         if lowercase(cur_ext) in known_exts
             out_path = stem * ext
         elseif !endswith(lowercase(out_path), ext)
             out_path = out_path * ext
         end
     end
-    Plots.savefig(p, out_path)
+    # Raster backends read p[:dpi] at save time; restore it afterwards so
+    # saving does not mutate the caller's figure.
+    old_dpi = p[:dpi]
+    p[:dpi] = dpi
+    try
+        Plots.savefig(p, out_path)
+    finally
+        p[:dpi] = old_dpi
+    end
     return out_path
 end
 
@@ -2172,46 +2367,97 @@ end
 # =============================================================================
 
 """
-    bathymetry_hillshade(elevation; azimuth = 315.0, altitude = 45.0) -> Matrix{Float64}
+    bathymetry_hillshade(elevation; lon = nothing, lat = nothing, dx = nothing,
+                         dy = nothing, azimuth = 315.0, altitude = 45.0)
+    -> Matrix{Float64}
 
 Hillshade of an elevation grid in `(lon, lat)` order.
 
-The surface gradient is computed with central differences over finite cells;
-the shading is the standard illumination model
+The surface gradient is computed with central differences over finite cells.
+Cell spacings are metric: explicit `dx`/`dy` (in metres) take precedence,
+otherwise `lon`/`lat` degree coordinates are converted to metres with the
+longitude spacing weighted by `cosd(mean(lat))`; with neither, grid indices are
+treated as unit spacing. The shading is the standard illumination model
 
 ```math
 I = \\sin\\alpha \\cos s + \\cos\\alpha \\sin s \\cos(A - a),
 ```
 
-where \$s\$ is the surface slope, \$A\$ the surface aspect, \$a\$ the sun azimuth,
-and \$\\alpha\$ the sun altitude. Non-finite cells are ignored and returned as
-`NaN`. Values lie in \$[0, 1]\$, with 1 facing the light.
+where \$s\$ is the surface slope, \$A\$ the downhill aspect (bearing clockwise
+from north), \$a\$ the sun azimuth, and \$\\alpha\$ the sun altitude. Non-finite
+cells are ignored and returned as `NaN`. Values lie in \$[0, 1]\$, with 1
+facing the light.
 """
 function bathymetry_hillshade(
     elevation::AbstractMatrix;
+    lon::Union{Nothing, AbstractVector} = nothing,
+    lat::Union{Nothing, AbstractVector} = nothing,
+    dx::Union{Nothing, Real} = nothing,
+    dy::Union{Nothing, Real} = nothing,
     azimuth::Real = 315.0,
     altitude::Real = 45.0,
 )
-    z = Float64.(elevation)
+    z = _float_array_nan(elevation)
     n_x, n_y = size(z)
     shade = fill(NaN, size(z))
     (n_x < 3 || n_y < 3) && return shade
+    cell_x, cell_y = _hillshade_spacing(z, lon, lat, dx, dy)
     az = deg2rad(azimuth)
     alt = deg2rad(altitude)
     for j in 2:(n_y - 1), i in 2:(n_x - 1)
         z_ij = z[i, j]
         neighbours = (z[i - 1, j], z[i + 1, j], z[i, j - 1], z[i, j + 1])
         all(isfinite, neighbours) && isfinite(z_ij) || continue
-        dz_dx = (z[i + 1, j] - z[i - 1, j]) / 2
-        dz_dy = (z[i, j + 1] - z[i, j - 1]) / 2
+        dz_dx = (z[i + 1, j] - z[i - 1, j]) / (2 * cell_x)
+        dz_dy = (z[i, j + 1] - z[i, j - 1]) / (2 * cell_y)
         slope = atan(hypot(dz_dx, dz_dy))
-        aspect = atan(-dz_dx, dz_dy)
+        # Downhill bearing clockwise from north: the gradient points uphill.
+        aspect = atan(-dz_dx, -dz_dy)
         shade[i, j] = clamp(
             sin(alt) * cos(slope) + cos(alt) * sin(slope) * cos(az - aspect),
             0.0, 1.0,
         )
     end
     return shade
+end
+
+# Metric cell spacing for the hillshade gradient (metres per grid step).
+function _hillshade_spacing(z, lon, lat, dx, dy)
+    n_x, n_y = size(z)
+    mean_lat = lat === nothing ? 0.0 : Statistics.mean(_float_array_nan(lat))
+    m_per_deg = deg2rad(1.0) * 6_371_000.0
+    cell_x = if dx !== nothing
+        Float64(dx)
+    elseif lon !== nothing
+        length(lon) == n_x || throw(DimensionMismatch(
+            "lon has $(length(lon)) values but the elevation grid has $n_x rows."))
+        _coordinate_spacing(lon) * m_per_deg * cosd(mean_lat)
+    else
+        1.0
+    end
+    cell_y = if dy !== nothing
+        Float64(dy)
+    elseif lat !== nothing
+        length(lat) == n_y || throw(DimensionMismatch(
+            "lat has $(length(lat)) values but the elevation grid has $n_y columns."))
+        _coordinate_spacing(lat) * m_per_deg
+    else
+        1.0
+    end
+    (isfinite(cell_x) && cell_x > 0.0) || throw(ArgumentError(
+        "Longitude cell spacing must be positive and finite; got $cell_x m " *
+        "(mean latitude $mean_lat)."))
+    (isfinite(cell_y) && cell_y > 0.0) || throw(ArgumentError(
+        "Latitude cell spacing must be positive and finite; got $cell_y m."))
+    return cell_x, cell_y
+end
+
+function _coordinate_spacing(v::AbstractVector)
+    length(v) >= 2 || throw(ArgumentError(
+        "A coordinate vector used for gradient spacing needs at least two values."))
+    s = Statistics.median(abs.(diff(Float64.(v))))
+    s > 0.0 || throw(ArgumentError("Coordinate vector has zero spacing."))
+    return s
 end
 
 """
@@ -2224,7 +2470,8 @@ Static bathymetry map of an elevation grid in metres (positive up).
 - `cmap`: Colour scheme symbol or `ColorScheme`; defaults to `:viridis`.
 - `clims::Union{Nothing, Tuple}`: Value limits; defaults to the finite
   elevation range.
-- `hillshade::Bool`: Overlay a shaded-relief layer derived from the gradient.
+- `hillshade::Bool`: Overlay a shaded-relief layer derived from metric gradients
+  (longitude spacing weighted by `cos(lat)`).
 - `contours::Bool`, `contour_levels::Int`, `contour_color`: Optional isobaths.
 - `coastline`: Ring collection (or `nothing`) drawn over the field.
 - `title`, `colorbar_title`, `xlabel`, `ylabel`: Labels.
@@ -2262,7 +2509,7 @@ function plot_bathymetry(
     size(elevation) == (length(lon), length(lat)) || error(
         "Elevation grid $(size(elevation)) must have shape (lon, lat) = " *
         "($(length(lon)), $(length(lat))).")
-    z = Float64.(elevation)
+    z = _float_array_nan(elevation)
     finite = filter(isfinite, z)
     isempty(finite) && error("Bathymetry grid has no finite values to plot.")
     limits = isnothing(clims) ? (minimum(finite), maximum(finite)) : clims
@@ -2288,7 +2535,7 @@ function plot_bathymetry(
     )
 
     if hillshade
-        shade = bathymetry_hillshade(z)
+        shade = bathymetry_hillshade(z; lon = lon, lat = lat)
         Plots.heatmap!(
             p, lon, lat, shade';
             c = :grays,
@@ -2299,8 +2546,10 @@ function plot_bathymetry(
     end
 
     if contours
+        # GR.contour expects size(z) == (length(x), length(y)), the opposite of
+        # heatmap; z is already in (lon, lat) order.
         Plots.contour!(
-            p, lon, lat, z';
+            p, lon, lat, z;
             levels = contour_levels,
             color = contour_color,
             alpha = 0.45,
@@ -2401,7 +2650,8 @@ Static map of predicted habitat suitability over a grid.
 - `clims`: Value limits; default `[0, 1]` for probability-like values,
   otherwise the finite range.
 - `coastline`: Optional ring collection drawn in black.
-- `time_index`: Slice of the `:time` axis when `suitability` is a cube.
+- `time_index`: Slice of the `:time` axis when `suitability` is a cube; required
+  when the cube holds more than one time slice.
 - `title`, `colorbar_title`, `xlabel`, `ylabel`: Labels.
 - `aspect_ratio`: Plot aspect; defaults to the geographic ratio.
 - `theme_kwargs`: NamedTuple of additional Plots attributes.
@@ -2413,7 +2663,7 @@ Static map of predicted habitat suitability over a grid.
 function plot_habitat_suitability(
     lon::AbstractVector,
     lat::AbstractVector,
-    suitability::AbstractArray{<:Real};
+    suitability::AbstractArray;
     captures = nothing,
     cmap = :viridis,
     clims = nothing,
@@ -2428,12 +2678,25 @@ function plot_habitat_suitability(
     kwargs...
 )
     z = if ndims(suitability) == 3
-        k = time_index === nothing ? size(suitability, 3) : time_index
+        n_time = size(suitability, 3)
+        k = if time_index === nothing
+            n_time == 1 || throw(ArgumentError(
+                "suitability is a 3-D cube with $n_time time slices; " *
+                "pass time_index to select one."))
+            1
+        else
+            time_index
+        end
+        1 <= k <= n_time || throw(BoundsError(size(suitability, 3), k))
         @view suitability[:, :, k]
-    else
+    elseif ndims(suitability) == 2
         suitability
+    else
+        throw(ArgumentError(
+            "suitability must be 2-D (lon, lat) or 3-D (lon, lat, time); " *
+            "got $(ndims(suitability)) dimensions."))
     end
-    z = Float64.(z)
+    z = _float_array_nan(z)
     size(z) == (length(lon), length(lat)) || error(
         "Suitability grid $(size(z)) must have shape (lon, lat) = " *
         "($(length(lon)), $(length(lat))).")

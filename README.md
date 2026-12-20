@@ -2,8 +2,9 @@
 
 `TethysPlots.jl` is the unified visualization, mapping, and geospatial diagnostics
 engine for the Tethys oceanographic, ecological, and spatial partitioning ecosystem.
-It delivers both publication-grade static vector graphics (via `Plots.jl`) and
-self-contained, standalone interactive GIS dashboards (via `Leaflet.js`).
+It delivers publication-grade static vector graphics (via `Plots.jl`, with an optional
+Makie extension) and single-file interactive GIS dashboards (via `Leaflet.js`).
+The `R/` directory carries a source-only R port of the two backends; see `R/README.md`.
 
 ---
 
@@ -12,12 +13,15 @@ self-contained, standalone interactive GIS dashboards (via `Leaflet.js`).
 ```mermaid
 graph TD
     Tethys["Tethys.jl<br/>(Core Tessellation, Geodesy, Bathymetry & Hydrodynamics)"]
-    TethysPlots["TethysPlots.jl<br/>(Static Plots & Leaflet Interactive Maps)"]
+    TethysClimateData["TethysClimateData.jl<br/>(Data Acquisition & Lakehouse)"]
+    TethysPlots["TethysPlots.jl<br/>(Static Plots, Makie Extension & Leaflet Interactive Maps)"]
     TethysBayes["TethysBayes.jl<br/>(Bayesian Spatio-Temporal Models & PPC)"]
     TethysDrift["TethysDrift.jl<br/>(Lagrangian Particle Tracking)"]
     TethysBio["TethysBio.jl<br/>(Individual-Based Ecological Dynamics)"]
 
+    Tethys --> TethysClimateData
     Tethys --> TethysPlots
+    TethysClimateData --> TethysPlots
     TethysPlots --> TethysBayes
     TethysPlots --> TethysDrift
     TethysPlots --> TethysBio
@@ -57,7 +61,8 @@ graph TD
     masking (`plot_hydrodynamic_section`).
 
 * **Interactive GIS Web Dashboards (Leaflet.js)**:
-  Zero-dependency HTML exports embedding full interactivity:
+  Single-file HTML exports embedding the data, styling, and map logic
+  (Leaflet.js and web fonts load from public CDNs at view time):
   * Pan, zoom, tile switcher, dynamic tooltips, and interactive legends.
   * Time-slider animation panels for spatio-temporal predictions (`leaflet_spacetime_map`).
   * Current density & ecological pinch-point visualizations (`leaflet_current_density_map`).
@@ -65,6 +70,8 @@ graph TD
 ---
 
 ## API Reference
+
+A selection; the full public surface is declared in `src/TethysPlots.jl`.
 
 * `choropleth(polygons, values; mode=:plots, cmap=:viridis, ...)`: Renders polygon choropleth.
 * `spatial_graph_plot(centroids, g; polygons=..., ...)`: Renders areal graph and boundary hull.
@@ -81,3 +88,5 @@ graph TD
 * `timeseries_ci(x, mean, lower, upper; ...)`: Time series with credible interval ribbon.
 * `save_plot(p, path)`: Saves static figure (`.png`, `.pdf`) or interactive HTML (`.html`).
 * `save_html(m, path)`: Saves interactive `LeafletMap` HTML document.
+* `makie_bathymetry(ds)`, `makie_coastline(...)`: Makie-backed bathymetry and coastline
+  layers, available when `Makie` is loaded.

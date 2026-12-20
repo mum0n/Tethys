@@ -40,12 +40,12 @@ end
 
 function LeafletMap(html::String; title::String="TethysPlots Leaflet Map", width::String="100%",
            height::String="650px", metadata=Dict{Symbol, Any}())
-    meta_dict = if metadata isa AbstractDict
-        Dict{Symbol, Any}(Symbol(k) => v for (k, v) in pairs(metadata))
-    elseif metadata isa NamedTuple
+    meta_dict = if metadata isa AbstractDict || metadata isa NamedTuple
         Dict{Symbol, Any}(Symbol(k) => v for (k, v) in pairs(metadata))
     else
-        Dict{Symbol, Any}()
+        throw(ArgumentError(
+            "metadata must be an AbstractDict or NamedTuple, got $(typeof(metadata))."
+        ))
     end
     return LeafletMap(html, title, width, height, meta_dict)
 end
@@ -76,25 +76,42 @@ Saves an interactive `LeafletMap` visualization or raw HTML string to a local `.
 # Returns
 - `String`: Absolute path of the written HTML file.
 """
-function save_html(m::LeafletMap, filepath::AbstractString)::String
-    dir = dirname(filepath)
-    if !isempty(dir) && !isdir(dir)
-        mkpath(dir)
+function _html_destination(filepath::AbstractString)::String
+    s = String(filepath)
+    return endswith(lowercase(s), ".html") ? s : s * ".html"
+end
+
+# Writes `content` to `path` through a temporary file in the destination
+# directory, so an interrupted write cannot leave a truncated document.
+function _atomic_write(path::AbstractString, content::AbstractString)::String
+    final_path = abspath(path)
+    dir = dirname(final_path)
+    isdir(dir) || mkpath(dir)
+    tmp_path, tmp_io = mktemp(dir)
+    try
+        write(tmp_io, content)
+        close(tmp_io)
+    catch
+        close(tmp_io)
+        rm(tmp_path; force = true)
+        rethrow()
     end
-    final_path = endswith(filepath, ".html") ? filepath : (filepath * ".html")
-    write(final_path, m.html)
-    return abspath(final_path)
+    try
+        mv(tmp_path, final_path; force = true)
+    catch
+        rm(tmp_path; force = true)
+        rethrow()
+    end
+    return final_path
+end
+
+function save_html(m::LeafletMap, filepath::AbstractString)::String
+    return _atomic_write(_html_destination(filepath), m.html)
 end
 
 
 function save_html(html_str::AbstractString, filepath::AbstractString)::String
-    dir = dirname(filepath)
-    if !isempty(dir) && !isdir(dir)
-        mkpath(dir)
-    end
-    final_path = endswith(filepath, ".html") ? filepath : (filepath * ".html")
-    write(final_path, html_str)
-    return abspath(final_path)
+    return _atomic_write(_html_destination(filepath), html_str)
 end
 
 
@@ -123,7 +140,8 @@ end
 Serializes Julia values to RFC 8259 compliant JSON that is safe to embed inside
 HTML `<script>` elements. Non-finite floating-point values (`NaN`, `±Inf`) are
 serialized as `null`, and `<`, `>`, `&` inside strings are escaped as Unicode
-code points to prevent `</script>` breakout.
+code points to prevent `</script>` breakout. Unsupported value types raise an
+`ArgumentError` instead of being stringified implicitly.
 """
 function _to_json(x)::String
     io = IOBuffer()
@@ -203,7 +221,13 @@ function _write_json(io::IO, d::Union{AbstractDict, NamedTuple})
     write(io, '}')
 end
 
-_write_json(io::IO, x) = _write_json(io, string(x))
+function _write_json(io::IO, x)
+    throw(ArgumentError(
+        "Cannot serialize value of type $(typeof(x)) to JSON; " *
+        "convert it to a supported type (String, Real, Bool, Nothing, " *
+        "AbstractVector, Tuple, AbstractDict, or NamedTuple) explicitly."
+    ))
+end
 
 """
     _fnv1a_hex(s::AbstractString)::String
@@ -239,6 +263,9 @@ function _format_scalar(v::Real)::String
         return @sprintf("%.4g", fv)
     end
 end
+
+# Formats a Real (including non-finite values) or a missing entry.
+_format_scalar_maybe(x) = x isa Real ? _format_scalar(x) : "No data"
 
 """
     _hex_to_rgb(hex::AbstractString)::Tuple{Float64, Float64, Float64}
@@ -286,18 +313,31 @@ end
     _get_cscheme(cmap)
 
 Resolves a `ColorSchemes.ColorScheme` object from a `ColorScheme`, a `Symbol`
-registered in `ColorSchemes`, a vector of hex color strings, or fallback `:viridis`.
+registered in `ColorSchemes`, or a non-empty vector of hex color strings.
+Unknown names and unsupported types raise an `ArgumentError`.
 """
 function _get_cscheme(cmap)::ColorSchemes.ColorScheme
     if cmap isa ColorSchemes.ColorScheme
         return cmap
     elseif cmap isa Symbol
-        return get(ColorSchemes.colorschemes, cmap, ColorSchemes.viridis)
-    elseif cmap isa AbstractVector{<:AbstractString} && !isempty(cmap)
+        if !haskey(ColorSchemes.colorschemes, cmap)
+            throw(ArgumentError(
+                "Unknown colormap $(repr(cmap)); use a name registered in " *
+                "ColorSchemes (e.g. :viridis, :plasma, :inferno, :RdBu, :tab10)."
+            ))
+        end
+        return ColorSchemes.colorschemes[cmap]
+    elseif cmap isa AbstractVector{<:AbstractString}
+        isempty(cmap) && throw(ArgumentError(
+            "cmap vector must contain at least one hex color."
+        ))
         cols = [RGB(_hex_to_rgb(h)...) for h in cmap]
         return ColorSchemes.ColorScheme(cols)
     else
-        return ColorSchemes.viridis
+        throw(ArgumentError(
+            "cmap must be a Symbol, ColorScheme, or vector of hex strings, got " *
+            "$(typeof(cmap))."
+        ))
     end
 end
 
@@ -309,18 +349,6 @@ Samples `cs` uniformly at `n` stops across `[0, 1]` and returns `"#rrggbb"` stri
 function _sample_cscheme_hex(cs::ColorSchemes.ColorScheme; n::Int = 256)::Vector{String}
     n >= 2 || throw(ArgumentError("n must be at least 2, got $n"))
     return [_rgb_to_hex(get(cs, t)) for t in range(0.0, 1.0, length = n)]
-end
-
-"""
-    _resolve_palette(cmap; n::Int = 256)::Vector{String}
-
-Resolves `cmap` (a `Symbol`, `ColorSchemes.ColorScheme`, or vector of hex strings)
-through `ColorSchemes` into an `n`-stop vector of hex color strings so static and
-interactive backends share identical color encodings.
-"""
-function _resolve_palette(cmap; n::Int = 256)::Vector{String}
-    cs = _get_cscheme(cmap)
-    return _sample_cscheme_hex(cs; n = n)
 end
 
 """
@@ -424,9 +452,12 @@ end
     _stationary_distribution(Gamma::AbstractMatrix{<:Real};
                              max_iter::Int = 2000, tol::Real = 1e-10)::Vector{Float64}
 
-Computes the principal left eigenvector `π` satisfying `π * Gamma = π` via power
-iteration with an L-infinity convergence check. Emits a warning if convergence is
-not reached within `max_iter` iterations.
+Computes the stationary distribution `π` of a row-stochastic transition matrix
+`Gamma`, i.e. the dominant left eigenvector satisfying `π * Gamma = π` and
+`sum(π) = 1`, via power iteration with an L-infinity convergence check.
+`Gamma` must be square, finite, non-negative, and have unit row sums; a
+column-stochastic matrix is rejected with a hint to pass `transpose(Gamma)`.
+Emits a warning if convergence is not reached within `max_iter` iterations.
 """
 function _stationary_distribution(
     Gamma::AbstractMatrix{<:Real};
@@ -437,6 +468,30 @@ function _stationary_distribution(
     if S != S2 || S == 0
         throw(DimensionMismatch(
             "Transition matrix Gamma must be non-empty and square, got ($S, $S2)."
+        ))
+    end
+    if !all(isfinite, Gamma)
+        throw(ArgumentError("Transition matrix Gamma must contain only finite entries."))
+    end
+    if any(x -> x < 0.0, Gamma)
+        throw(ArgumentError(
+            "Transition matrix Gamma must be non-negative; found minimum $(minimum(Gamma))."
+        ))
+    end
+    row_sums = vec(sum(Gamma, dims = 2))
+    if any(rs -> rs <= 0.0, row_sums)
+        throw(ArgumentError(
+            "Every row of Gamma must have a positive sum; got row sums $(row_sums)."
+        ))
+    end
+    if !all(rs -> isapprox(rs, 1.0; atol = 1e-8), row_sums)
+        col_sums = vec(sum(Gamma, dims = 1))
+        hint = all(cs -> isapprox(cs, 1.0; atol = 1e-8), col_sums) ?
+            " Gamma is column-stochastic; pass transpose(Gamma) to obtain its " *
+            "row-stochastic transition matrix." : ""
+        throw(ArgumentError(
+            "Gamma must be row-stochastic (each row sums to 1); got row sums " *
+            "$(row_sums)." * hint
         ))
     end
     pi_vec = fill(1.0 / S, S)
@@ -464,7 +519,9 @@ end
 Validates and prepares a continuous scalar field for both static and interactive
 choropleths. Supports `scale = :linear` and `scale = :log10`, as well as
 `clims = nothing` (2nd-98th percentiles), `clims = :extrema` / `:full`, or an
-explicit `(vmin, vmax)` tuple.
+explicit `(vmin, vmax)` tuple. `missing` and `nothing` entries are converted to
+`NaN` and excluded by the returned `mask`; other non-real entries raise an
+`ArgumentError`.
 """
 function _prepare_continuous_field(
     values;
@@ -481,7 +538,18 @@ function _prepare_continuous_field(
         throw(ArgumentError("center_zero = true is incompatible with scale = :log10."))
     end
 
-    raw_vals = collect(Float64, values)
+    raw_vals = Float64[]
+    for (k, v) in enumerate(values)
+        if ismissing(v) || isnothing(v)
+            push!(raw_vals, NaN)
+        elseif v isa Real
+            push!(raw_vals, Float64(v))
+        else
+            throw(ArgumentError(
+                "values[$k] must be Real, missing, or nothing, got $(typeof(v))."
+            ))
+        end
+    end
     mask = isfinite.(raw_vals)
 
     work_vals = if scale == :log10
@@ -549,6 +617,12 @@ function _prepare_continuous_field(
         lim = max(abs(eff_vmin), abs(eff_vmax))
         eff_vmin, eff_vmax = -lim, lim
     end
+    if eff_vmin > eff_vmax
+        throw(ArgumentError(
+            "Resolved value range is empty: vmin = $eff_vmin exceeds vmax = $eff_vmax. " *
+            "Check vmin/vmax/clims."
+        ))
+    end
 
     return (
         raw_vals = raw_vals,
@@ -565,7 +639,9 @@ end
                                 min_alpha::Real = 0.25, max_alpha::Real = 0.95)
 
 Validates optional per-unit uncertainty standard deviations `values_sd` and computes
-per-unit fill opacity values inversely proportional to normalized uncertainty.
+per-unit fill opacity values inversely proportional to normalized uncertainty:
+`alpha_i = max_alpha - (sd_i / max(sd)) * (max_alpha - min_alpha)`. Requires
+`0 <= min_alpha <= max_alpha <= 1`.
 """
 function _prepare_uncertainty_alphas(
     values_sd,
@@ -573,15 +649,33 @@ function _prepare_uncertainty_alphas(
     min_alpha::Real = 0.25,
     max_alpha::Real = 0.95
 )
+    min_a, max_a = Float64(min_alpha), Float64(max_alpha)
+    if !(0.0 <= min_a <= max_a <= 1.0)
+        throw(ArgumentError(
+            "Require 0 <= min_alpha <= max_alpha <= 1, got min_alpha = $min_alpha " *
+            "and max_alpha = $max_alpha."
+        ))
+    end
     if isnothing(values_sd)
         return (
             has_sd = false,
             sd_vals = nothing,
-            alphas = fill(Float64(max_alpha), n_poly),
+            alphas = fill(max_a, n_poly),
             max_sd = 0.0
         )
     end
-    sd_vals = collect(Float64, values_sd)
+    sd_vals = Float64[]
+    for (i, v) in enumerate(values_sd)
+        if ismissing(v) || isnothing(v)
+            push!(sd_vals, NaN)
+        elseif v isa Real
+            push!(sd_vals, Float64(v))
+        else
+            throw(ArgumentError(
+                "values_sd[$i] must be Real, missing, or nothing, got $(typeof(v))."
+            ))
+        end
+    end
     if length(sd_vals) != n_poly
         throw(DimensionMismatch(
             "length(values_sd) ($(length(sd_vals))) must match length(polygons) ($n_poly)."
@@ -597,12 +691,12 @@ function _prepare_uncertainty_alphas(
     alphas = Vector{Float64}(undef, n_poly)
     for i in 1:n_poly
         if !isfinite(sd_vals[i])
-            alphas[i] = Float64(min_alpha)
+            alphas[i] = min_a
         elseif max_sd <= 1e-12
-            alphas[i] = Float64(max_alpha)
+            alphas[i] = max_a
         else
             u = sd_vals[i] / max_sd
-            alphas[i] = Float64(max_alpha) - u * (Float64(max_alpha) - Float64(min_alpha))
+            alphas[i] = max_a - u * (max_a - min_a)
         end
     end
     return (has_sd = true, sd_vals = sd_vals, alphas = alphas, max_sd = max_sd)
@@ -619,11 +713,24 @@ function _is_categorical_values(values, categorical::Bool)::Bool
     return false
 end
 
+# Sorts level labels lexicographically, except when every label parses as a
+# number, in which case numeric order is used ("2" before "10").
+function _sorted_levels(vals::Vector{String})::Vector{String}
+    uniq = sort(unique(vals))
+    parsed = [tryparse(Float64, s) for s in uniq]
+    if all(x -> !isnothing(x), parsed)
+        return uniq[sortperm([something(x) for x in parsed])]
+    end
+    return uniq
+end
+
 """
     _prepare_categorical_field(values, cmap; levels = nothing)
 
 Maps categorical unit values to ordered level names and discrete `RGB` / hex colors.
 Missing, `nothing`, or non-finite numeric entries are represented as `nothing`.
+Implicit levels are ordered lexicographically, or numerically when every level
+parses as a number. `cmap = nothing` selects `:tab10`.
 """
 function _prepare_categorical_field(values, cmap; levels = nothing)
     n = length(values)
@@ -650,11 +757,10 @@ function _prepare_categorical_field(values, cmap; levels = nothing)
         end
         lvls
     else
-        sort(unique(present))
+        _sorted_levels(present)
     end
 
-    effective_cmap = (cmap === :viridis) ? :tab10 : cmap
-    cs = _get_cscheme(effective_cmap)
+    cs = _get_cscheme(isnothing(cmap) ? :tab10 : cmap)
     k = length(cat_levels)
     level_rgb = Dict{String, RGB{Float64}}()
     level_hex = Dict{String, String}()
@@ -678,6 +784,130 @@ function _prepare_categorical_field(values, cmap; levels = nothing)
         level_hex = level_hex,
         has_missing = any(isnothing, cats)
     )
+end
+
+# Builds a JavaScript inverse of `transform_point` for the planar-coordinate
+# readout. The forward map is sampled on a regular lon/lat grid over the map
+# bounds and inverted by bilinear interpolation. Geographic transforms are
+# exact identities and need no grid.
+function _inverse_transform_js(
+    tf,
+    lon_min::Real,
+    lon_max::Real,
+    lat_min::Real,
+    lat_max::Real;
+    n::Int = 20
+)::String
+    n >= 2 || throw(ArgumentError("n must be at least 2, got $n"))
+    if tf.is_geo
+        return "function invertTransform(lon, lat) { return [lon, lat]; }"
+    end
+    lon0, lon1 = Float64(lon_min), Float64(lon_max)
+    lat0, lat1 = Float64(lat_min), Float64(lat_max)
+    if !(isfinite(lon0) && isfinite(lon1) && isfinite(lat0) && isfinite(lat1))
+        throw(ArgumentError(
+            "Map bounds must be finite to build an inverse coordinate lookup."
+        ))
+    end
+    if lon1 <= lon0
+        lon0 -= 0.5
+        lon1 += 0.5
+    end
+    if lat1 <= lat0
+        lat0 -= 0.5
+        lat1 += 0.5
+    end
+    lons = range(lon0, lon1; length = n + 1)
+    lats = range(lat0, lat1; length = n + 1)
+    xs = Float64[]
+    ys = Float64[]
+    for lat in lats, lon in lons
+        x, y = project_forward(tf.projection, lon, lat)
+        push!(xs, round(Float64(x), digits = 4))
+        push!(ys, round(Float64(y), digits = 4))
+    end
+    grid = (
+        lon0 = lon0,
+        dlon = (lon1 - lon0) / n,
+        lat0 = lat0,
+        dlat = (lat1 - lat0) / n,
+        nx = n + 1,
+        xs = xs,
+        ys = ys
+    )
+    return """
+    var invGrid = $(_to_json(grid));
+    function invertTransform(lon, lat) {
+      var fx = (lon - invGrid.lon0) / invGrid.dlon;
+      var fy = (lat - invGrid.lat0) / invGrid.dlat;
+      fx = Math.max(0, Math.min(invGrid.nx - 1.000001, fx));
+      fy = Math.max(0, Math.min(invGrid.nx - 1.000001, fy));
+      var i = Math.floor(fx), j = Math.floor(fy);
+      var tx = fx - i, ty = fy - j;
+      var k = j * invGrid.nx + i;
+      function bil(arr) {
+        var v00 = arr[k], v10 = arr[k + 1];
+        var v01 = arr[k + invGrid.nx], v11 = arr[k + invGrid.nx + 1];
+        return (v00 * (1 - tx) + v10 * tx) * (1 - ty) +
+               (v01 * (1 - tx) + v11 * tx) * ty;
+      }
+      return [bil(invGrid.xs), bil(invGrid.ys)];
+    }
+    """
+end
+
+# Returns row indices, column indices, and values of the nonzero entries of a
+# spatial weights matrix, supporting both sparse and dense storage. Entries
+# follow row semantics: w_ij = W[i, j].
+function _weight_triplets(W::AbstractMatrix)
+    if W isa SparseArrays.AbstractSparseMatrix
+        w_rows, w_cols, w_vals = findnz(W)
+        vals = Float64.(w_vals)
+        if any(v -> !isfinite(v), vals)
+            throw(ArgumentError(
+                "Spatial weights matrix W must contain only finite nonzero values."
+            ))
+        end
+        return w_rows, w_cols, vals
+    end
+    w_rows = Int[]
+    w_cols = Int[]
+    w_vals = Float64[]
+    for j in axes(W, 2), i in axes(W, 1)
+        w = W[i, j]
+        iszero(w) && continue
+        if !isfinite(w)
+            throw(ArgumentError(
+                "Spatial weights matrix W must contain only finite values; " *
+                "found W[$i, $j] = $w."
+            ))
+        end
+        push!(w_rows, i)
+        push!(w_cols, j)
+        push!(w_vals, Float64(w))
+    end
+    return w_rows, w_cols, w_vals
+end
+
+# Mean nearest-neighbour spacing between centroids. Returns 1.0 for a
+# single-unit or degenerate domain instead of reducing an empty collection.
+function _mean_nearest_spacing(centroids)::Float64
+    S = length(centroids)
+    S <= 1 && return 1.0
+    dists = Float64[]
+    for i in 1:min(S, 25)
+        ci = centroids[i]
+        best = Inf
+        for (j, cj) in enumerate(centroids)
+            j == i && continue
+            d = sqrt((cj[1] - ci[1])^2 + (cj[2] - ci[2])^2)
+            if isfinite(d) && d < best
+                best = d
+            end
+        end
+        isfinite(best) && push!(dists, best)
+    end
+    return isempty(dists) ? 1.0 : mean(dists)
 end
 
 # =============================================================================
@@ -743,9 +973,6 @@ function _generate_leaflet_html_document(;
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
         integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
         crossorigin=""/>
-
-  <!-- Chart.js for Interactive Metrics -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 
   <style>
     :root {
@@ -1063,31 +1290,11 @@ end
 # =============================================================================
 
 """
-    leaflet_choropleth(polygons, values;
-                       title="Spatial Choropleth Map", cmap=:viridis,
-                       vmin=nothing, vmax=nothing, clims=nothing, center_zero=false,
-                       colorbar_label="Value", border_color="#333333", border_width=1.0,
-                       fill_opacity=0.82, tooltip_prefix="Unit", extra_props=nothing,
-                       width="100%", height="650px", dark_mode=true, kwargs...)
+    _leaflet_choropleth_categorical(polygons, values; cmap=:tab10, levels=nothing,
+                                    colorbar_label="Category", ...)
 
-Renders an interactive polygon choropleth map in Leaflet HTML format.
-
-# Mathematical Formulation
-Each spatial unit ``i \\in \\{1,\\dots,S\\}`` is mapped to color ``\\mathcal{C}(v_i)``
-interpolated across `cmap` over ``[v_{\\min}, v_{\\max}]``.
-
-# Arguments
-- `polygons`: Collection of polygon coordinate vectors `Vector{Vector{Tuple{Real, Real}}}`.
-- `values`: Scalar value vector across polygons of length ``S``.
-- `title::String`: Map super-title. Default: `"Spatial Choropleth Map"`.
-- `cmap::Symbol`: Colormap (`:viridis`, `:plasma`, `:inferno`, `:turbo`, `:cividis`, `:coolwarm`, `:RdBu`, `:Blues`, `:YlOrRd`).
-- `vmin`, `vmax`: Value domain bounds (defaults to 2nd and 98th empirical percentiles).
-- `center_zero::Bool`: Whether to center colormap symmetrically around 0.
-- `colorbar_label::String`: Label on interactive colorbar legend.
-- `fill_opacity::Real`: Polygon fill transparency (default: `0.82`).
-
-# Returns
-- `LeafletMap`: Standalone interactive visualization container.
+Renders the categorical branch of [`leaflet_choropleth`](@ref). Missing or
+non-finite values are drawn in neutral gray and listed as "No data".
 """
 function _leaflet_choropleth_categorical(
     polygons,
@@ -1109,7 +1316,14 @@ function _leaflet_choropleth_categorical(
     dark_mode::Bool = true
 )::LeafletMap
     n_poly = length(polygons)
-    @assert length(values) == n_poly "length(values) ($(length(values))) must match length(polygons) ($n_poly)"
+    if length(values) != n_poly
+        throw(DimensionMismatch(
+            "length(values) ($(length(values))) must match length(polygons) ($n_poly)."
+        ))
+    end
+    if !(0.0 <= fill_opacity <= 1.0)
+        throw(ArgumentError("fill_opacity must lie in [0, 1], got $fill_opacity."))
+    end
 
     cat_info = _prepare_categorical_field(values, cmap; levels = levels)
 
@@ -1291,11 +1505,70 @@ function _leaflet_choropleth_categorical(
     )
 end
 
+"""
+    leaflet_choropleth(polygons, values;
+                       title="Spatial Choropleth Map", cmap=nothing,
+                       vmin=nothing, vmax=nothing, clims=nothing, center_zero=false,
+                       scale=:linear, categorical=false, levels=nothing,
+                       values_sd=nothing, colorbar_label=nothing,
+                       border_color="#475569", border_width=1.0,
+                       fill_opacity=0.82, tooltip_prefix="Unit", extra_props=nothing,
+                       au=nothing, wkt=nothing, is_geo=nothing,
+                       centroids=nothing, hull_coords=nothing,
+                       show_centroids=false, show_hull=false,
+                       width="100%", height="650px", dark_mode=true, kwargs...)
+
+Renders an interactive polygon choropleth map in Leaflet HTML format.
+
+# Mathematical Formulation
+Each spatial unit ``i \\in \\{1,\\dots,S\\}`` is mapped to color ``\\mathcal{C}(v_i)``
+interpolated across `cmap` over ``[v_{\\min}, v_{\\max}]``. When the field is
+constant (``v_{\\max} = v_{\\min}``), every unit receives the middle color of the
+palette, matching the static backend. Categorical values are mapped to discrete
+level colors instead.
+
+# Arguments
+- `polygons`: Collection of polygon coordinate vectors `Vector{Vector{Tuple{Real, Real}}}`.
+- `values`: Scalar value vector across polygons of length ``S``.
+- `title::String`: Map super-title. Default: `"Spatial Choropleth Map"`.
+- `cmap`: Colormap specification (`Symbol`, `ColorSchemes.ColorScheme`, or vector
+  of hex strings). `nothing` selects `:viridis` for continuous fields and
+  `:tab10` for categorical fields.
+- `vmin`, `vmax`: Value domain bounds (defaults to 2nd and 98th empirical percentiles).
+- `clims`: `nothing`, `:extrema`/`:full`, or an explicit `(vmin, vmax)` tuple.
+- `center_zero::Bool`: Whether to center colormap symmetrically around 0.
+- `scale::Symbol`: Value scaling, `:linear` or `:log10`.
+- `categorical::Bool`: Forces categorical encoding; non-real values are treated
+  as categorical automatically.
+- `levels`: Explicit ordered category levels (categorical fields only).
+- `values_sd`: Optional per-unit uncertainty standard deviations. Fill opacity
+  decreases as uncertainty increases.
+- `colorbar_label`: Label on the interactive colorbar legend. `nothing` selects
+  `"Value"` for continuous fields and `"Category"` for categorical fields.
+- `border_color::String`: Polygon stroke color (default: `"#475569"`).
+- `border_width::Real`: Polygon stroke width (default: `1.0`).
+- `fill_opacity::Real`: Maximum polygon fill opacity in `[0, 1]` (default: `0.82`).
+- `tooltip_prefix::String`: Prefix of the popup title (default: `"Unit"`).
+- `extra_props`: Optional `Dict` mapping unit index to extra popup properties.
+- `au`: Areal-units container used to extract a CRS WKT when `wkt` is absent.
+- `wkt`: Explicit CRS WKT or projection definition; overrides `au`.
+- `is_geo`: Explicit declaration that coordinates are geographic (degrees) or
+  planar (projected). Required only when no CRS string is available.
+- `centroids`: Optional unit centroids used by the centroid overlay.
+- `hull_coords`: Optional boundary hull ring used by the hull overlay.
+- `show_centroids`, `show_hull`: Toggle the centroid and hull overlays.
+- `width`, `height`: CSS dimensions of the map wrapper.
+- `dark_mode::Bool`: Selects the dark or light base tile layer.
+- `kwargs...`: Additional keywords are accepted for API compatibility and ignored.
+
+# Returns
+- `LeafletMap`: Standalone interactive visualization container.
+"""
 function leaflet_choropleth(
     polygons,
     values;
     title::String = "Spatial Choropleth Map",
-    cmap = :viridis,
+    cmap = nothing,
     vmin = nothing,
     vmax = nothing,
     clims = nothing,
@@ -1304,7 +1577,7 @@ function leaflet_choropleth(
     categorical::Bool = false,
     levels = nothing,
     values_sd = nothing,
-    colorbar_label::String = "Value",
+    colorbar_label::Union{Nothing, String} = nothing,
     border_color::String = "#475569",
     border_width::Real = 1.0,
     fill_opacity::Real = 0.82,
@@ -1313,6 +1586,10 @@ function leaflet_choropleth(
     au = nothing,
     wkt::Union{Nothing, AbstractString} = nothing,
     is_geo::Union{Nothing, Bool} = nothing,
+    centroids = nothing,
+    hull_coords = nothing,
+    show_centroids::Bool = false,
+    show_hull::Bool = false,
     width::String = "100%",
     height::String = "650px",
     dark_mode::Bool = true,
@@ -1322,9 +1599,9 @@ function leaflet_choropleth(
         return _leaflet_choropleth_categorical(
             polygons, values;
             title = title,
-            cmap = cmap,
+            cmap = isnothing(cmap) ? :tab10 : cmap,
             levels = levels,
-            colorbar_label = colorbar_label == "Value" ? "Category" : colorbar_label,
+            colorbar_label = isnothing(colorbar_label) ? "Category" : colorbar_label,
             border_color = border_color,
             border_width = border_width,
             fill_opacity = fill_opacity,
@@ -1340,7 +1617,14 @@ function leaflet_choropleth(
     end
 
     n_poly = length(polygons)
-    @assert length(values) == n_poly "length(values) ($(length(values))) must match length(polygons) ($n_poly)"
+    if length(values) != n_poly
+        throw(DimensionMismatch(
+            "length(values) ($(length(values))) must match length(polygons) ($n_poly)."
+        ))
+    end
+    if !(0.0 <= fill_opacity <= 1.0)
+        throw(ArgumentError("fill_opacity must lie in [0, 1], got $fill_opacity."))
+    end
 
     field = _prepare_continuous_field(
         values; clims = clims, vmin = vmin, vmax = vmax,
@@ -1350,18 +1634,19 @@ function leaflet_choropleth(
     work_vals = field.work_vals
     mask = field.mask
     vmin_w, vmax_w = field.vmin, field.vmax
-    if abs(vmax_w - vmin_w) < 1e-12
-        vmax_w = vmin_w + 1.0
-    end
+    is_constant = abs(vmax_w - vmin_w) < 1e-12
     has_missing = any(.!mask)
 
+    max_alpha = Float64(fill_opacity)
     sd_info = _prepare_uncertainty_alphas(
-        values_sd, n_poly; min_alpha = 0.25, max_alpha = Float64(fill_opacity)
+        values_sd, n_poly; min_alpha = min(0.25, max_alpha), max_alpha = max_alpha
     )
 
-    effective_cmap = (center_zero && cmap === :viridis) ? :RdBu : cmap
+    cmap_eff = isnothing(cmap) ? :viridis : cmap
+    effective_cmap = (center_zero && cmap_eff === :viridis) ? :RdBu : cmap_eff
     cs = _get_cscheme(effective_cmap)
     palette = _sample_cscheme_hex(cs; n = 256)
+    cb_label = isnothing(colorbar_label) ? "Value" : colorbar_label
 
     # Extract WKT from au if provided
     wkt_str = !isnothing(wkt) ? string(wkt) : extract_wkt(au)
@@ -1461,8 +1746,9 @@ function leaflet_choropleth(
     min_lng = !isempty(all_lngs) ? minimum(all_lngs) : -1.0
     max_lng = !isempty(all_lngs) ? maximum(all_lngs) : 1.0
 
-    gradient_css = _css_gradient_from_palette(palette)
-    map_id = "tethys_plots_map_" * _fnv1a_hex(string(title, "|", n_poly, "|", vmin_w, "|", vmax_w, "|", colorbar_label, "|", scale))
+    mid_hex = _rgb_to_hex(get(cs, 0.5))
+    gradient_css = is_constant ? mid_hex : _css_gradient_from_palette(palette)
+    map_id = "tethys_plots_map_" * _fnv1a_hex(string(title, "|", n_poly, "|", vmin_w, "|", vmax_w, "|", cb_label, "|", scale))
 
     disp_vmin = scale == :log10 ? 10.0^vmin_w : vmin_w
     disp_vmid = scale == :log10 ? 10.0^((vmin_w + vmax_w) / 2.0) : (vmin_w + vmax_w) / 2.0
@@ -1470,7 +1756,7 @@ function leaflet_choropleth(
     vmin_lbl = _format_scalar(disp_vmin)
     vmid_lbl = _format_scalar(disp_vmid)
     vmax_lbl = _format_scalar(disp_vmax)
-    eff_cb_label = scale == :log10 ? string(colorbar_label, " (log10 scale)") : colorbar_label
+    eff_cb_label = scale == :log10 ? string(cb_label, " (log10 scale)") : cb_label
 
     tooltip_prefix_js = _to_json(tooltip_prefix)
     colorbar_label_js = _to_json(eff_cb_label)
@@ -1485,17 +1771,62 @@ function leaflet_choropleth(
     orig_row_js = !tf.is_geo ? " + '<div class=\"tethys-plots-popup-row\"><span class=\"tethys-plots-popup-label\">Orig Centroid:</span><span class=\"tethys-plots-popup-val\">(' + props.orig_x + ', ' + props.orig_y + ')</span></div>'" : ""
     sd_row_js = sd_info.has_sd ? " + '<div class=\"tethys-plots-popup-row\"><span class=\"tethys-plots-popup-label\">Uncertainty (SD):</span><span class=\"tethys-plots-popup-val\">' + escapeHtml(props.sd_str) + '</span></div>'" : ""
 
+    centroid_json = "null"
+    if show_centroids
+        isnothing(centroids) && throw(ArgumentError(
+            "show_centroids = true requires the `centroids` keyword."
+        ))
+        length(centroids) == n_poly || throw(DimensionMismatch(
+            "length(centroids) ($(length(centroids))) must match length(polygons) ($n_poly)."
+        ))
+        c_features = Vector{Dict{String, Any}}()
+        for (i, c) in enumerate(centroids)
+            (length(c) >= 2 && isfinite(c[1]) && isfinite(c[2])) || throw(ArgumentError(
+                "centroids[$i] must be a finite (x, y) pair, got $(repr(c))."
+            ))
+            ct = transform_point(tf, c)
+            push!(c_features, Dict{String, Any}(
+                "type" => "Feature",
+                "properties" => Dict{String, Any}("unit_id" => i),
+                "geometry" => Dict{String, Any}(
+                    "type" => "Point",
+                    "coordinates" => [Float64(ct[1]), Float64(ct[2])]
+                )
+            ))
+        end
+        centroid_json = _to_json(Dict{String, Any}(
+            "type" => "FeatureCollection", "features" => c_features
+        ))
+    end
+
+    hull_json = "null"
+    if show_hull && !isnothing(hull_coords)
+        h_trans = transform_polygon(tf, hull_coords)
+        if length(h_trans) >= 3
+            h_ring = [[Float64(pt[1]), Float64(pt[2])] for pt in h_trans]
+            h_ring[1] != h_ring[end] && push!(h_ring, h_ring[1])
+            hull_json = _to_json(Dict{String, Any}(
+                "type" => "Feature",
+                "geometry" => Dict{String, Any}(
+                    "type" => "Polygon", "coordinates" => [h_ring]
+                )
+            ))
+        end
+    end
+
     map_setup_js = """
     var isGeo = $(tf.is_geo ? "true" : "false");
     var tooltipPrefix = $(tooltip_prefix_js);
     var colorbarLabel = $(colorbar_label_js);
     var hasMissingData = $(has_missing_js);
     var hasSdOpacity = $(has_sd_js);
+    var isConstantField = $(is_constant ? "true" : "false");
     var map = L.map($(_to_json(map_id)), { attributionControl: false });
 
     if (isGeo) {
       L.control.scale({ imperial: false }).addTo(map);
     } else {
+      $(_inverse_transform_js(tf, min_lng, max_lng, min_lat, max_lat))
       var coordControl = L.control({ position: 'bottomleft' });
       coordControl.onAdd = function() {
         var div = L.DomUtil.create('div', 'tethys-plots-coord-indicator');
@@ -1506,9 +1837,8 @@ function leaflet_choropleth(
       map.on('mousemove', function(e) {
         var el = document.querySelector('.tethys-plots-coord-indicator');
         if (el) {
-          var origX = (e.latlng.lng - ($(tf.lon_center))) / ($(tf.scale)) + ($(tf.x_mean));
-          var origY = (e.latlng.lat - ($(tf.lat_center))) / ($(tf.scale)) + ($(tf.y_mean));
-          el.innerHTML = 'Planar (x: ' + origX.toFixed(2) + ', y: ' + origY.toFixed(2) + ') [1:1]';
+          var orig = invertTransform(e.latlng.lng, e.latlng.lat);
+          el.innerHTML = 'Planar (x: ' + orig[0].toFixed(2) + ', y: ' + orig[1].toFixed(2) + ') [1:1]';
         }
       });
     }
@@ -1598,18 +1928,44 @@ function leaflet_choropleth(
       var sdNoteHtml = hasSdOpacity
         ? '<div class="tethys-plots-nodata-row"><span>Opacity inversely reflects uncertainty (SD)</span></div>'
         : '';
+      var labelsHtml = isConstantField
+        ? '<div class="tethys-plots-colorbar-labels"><span>' + escapeHtml($(vmin_lbl_js)) + '</span></div>'
+        : '<div class="tethys-plots-colorbar-labels">' +
+          '<span>' + escapeHtml($(vmin_lbl_js)) + '</span>' +
+          '<span>' + escapeHtml($(vmid_lbl_js)) + '</span>' +
+          '<span>' + escapeHtml($(vmax_lbl_js)) + '</span>' +
+          '</div>';
       div.innerHTML = '<div class="tethys-plots-legend-title">' + escapeHtml(colorbarLabel) + '</div>' +
         '<div class="tethys-plots-colorbar" style="background: ' + $(gradient_css_js) + ';"></div>' +
-        '<div class="tethys-plots-colorbar-labels">' +
-        '<span>' + escapeHtml($(vmin_lbl_js)) + '</span>' +
-        '<span>' + escapeHtml($(vmid_lbl_js)) + '</span>' +
-        '<span>' + escapeHtml($(vmax_lbl_js)) + '</span>' +
-        '</div>' + noDataHtml + sdNoteHtml;
+        labelsHtml + noDataHtml + sdNoteHtml;
       return div;
     };
     legend.addTo(map);
 
-    L.control.layers(baseLayers, { "Choropleth Layer": geojsonLayer }, { position: 'topright' }).addTo(map);
+    var overlayLayers = { "Choropleth Layer": geojsonLayer };
+
+    var centroidData = $(centroid_json);
+    if (centroidData !== null) {
+      var centroidLayer = L.geoJSON(centroidData, {
+        pointToLayer: function(feature, latlng) {
+          return L.circleMarker(latlng, {
+            radius: 3.2, fillColor: '#0f172a', color: '#f8fafc',
+            weight: 1.0, fillOpacity: 1.0
+          });
+        }
+      }).addTo(map);
+      overlayLayers["Centroids"] = centroidLayer;
+    }
+
+    var hullData = $(hull_json);
+    if (hullData !== null) {
+      var hullLayer = L.geoJSON(hullData, {
+        style: { fillColor: 'transparent', color: '#fbbf24', weight: 2.0, dashArray: '5, 5' }
+      }).addTo(map);
+      overlayLayers["Boundary Hull"] = hullLayer;
+    }
+
+    L.control.layers(baseLayers, overlayLayers, { position: 'topright' }).addTo(map);
     """
 
     doc = _generate_leaflet_html_document(
@@ -1634,7 +1990,10 @@ end
 function leaflet_spatial_graph(au::NamedTuple, g; kwargs...)
     polys = extract_polygons(au)
     cents = extract_centroids(au)
-    return leaflet_spatial_graph(cents, g; polygons = polys, kwargs...)
+    hull = hasproperty(au, :hull_coords) ? au.hull_coords : nothing
+    return leaflet_spatial_graph(
+        cents, g; polygons = polys, hull_coords = hull, au = au, kwargs...
+    )
 end
 
 """
@@ -1673,23 +2032,28 @@ function leaflet_spatial_graph(
     wkt_str = !isnothing(wkt) ? string(wkt) : extract_wkt(au)
     effective_geo = isnothing(wkt_str) && isnothing(is_geo) ? true : is_geo
 
-    # Collect all points to configure transformer
+    # Collect all points to configure transformer. Non-finite centroids are
+    # rejected explicitly: they would otherwise reach the node layer as NaN
+    # coordinates and poison the map bounds.
     all_raw_pts = Tuple{Float64, Float64}[]
-    for c in centroids
-        if length(c) >= 2 && !isnan(c[1]) && !isnan(c[2])
-            push!(all_raw_pts, (float(c[1]), float(c[2])))
+    for (i, c) in enumerate(centroids)
+        if !(length(c) >= 2 && isfinite(c[1]) && isfinite(c[2]))
+            throw(ArgumentError(
+                "centroids[$i] must be a finite (x, y) pair, got $(repr(c))."
+            ))
         end
+        push!(all_raw_pts, (float(c[1]), float(c[2])))
     end
     if !isnothing(polygons)
         for poly in polygons, pt in poly
-            if length(pt) >= 2 && !isnan(pt[1]) && !isnan(pt[2])
+            if length(pt) >= 2 && isfinite(pt[1]) && isfinite(pt[2])
                 push!(all_raw_pts, (float(pt[1]), float(pt[2])))
             end
         end
     end
     if !isnothing(pts)
         for pt in pts
-            if length(pt) >= 2 && !isnan(pt[1]) && !isnan(pt[2])
+            if length(pt) >= 2 && isfinite(pt[1]) && isfinite(pt[2])
                 push!(all_raw_pts, (float(pt[1]), float(pt[2])))
             end
         end
@@ -1728,21 +2092,24 @@ function leaflet_spatial_graph(
     # 2. Graph Edges GeoJSON
     edges_features = Vector{Dict{String, Any}}()
     for (u, v) in edges_list
-        if u <= S && v <= S
-            c1_trans = transform_point(tf, centroids[u])
-            c2_trans = transform_point(tf, centroids[v])
-            push!(edges_features, Dict{String, Any}(
-                "type" => "Feature",
-                "properties" => Dict{String, Any}("src" => u, "dst" => v),
-                "geometry" => Dict{String, Any}(
-                    "type" => "LineString",
-                    "coordinates" => [
-                        [Float64(c1_trans[1]), Float64(c1_trans[2])],
-                        [Float64(c2_trans[1]), Float64(c2_trans[2])]
-                    ]
-                )
+        if !(1 <= u <= S && 1 <= v <= S)
+            throw(ArgumentError(
+                "Graph edge ($u, $v) is outside the valid vertex range 1:$S."
             ))
         end
+        c1_trans = transform_point(tf, centroids[u])
+        c2_trans = transform_point(tf, centroids[v])
+        push!(edges_features, Dict{String, Any}(
+            "type" => "Feature",
+            "properties" => Dict{String, Any}("src" => u, "dst" => v),
+            "geometry" => Dict{String, Any}(
+                "type" => "LineString",
+                "coordinates" => [
+                    [Float64(c1_trans[1]), Float64(c1_trans[2])],
+                    [Float64(c2_trans[1]), Float64(c2_trans[2])]
+                ]
+            )
+        ))
     end
     edges_collection = _to_json(Dict{String, Any}(
         "type" => "FeatureCollection", "features" => edges_features
@@ -1756,6 +2123,10 @@ function leaflet_spatial_graph(
                 p_trans = transform_polygon(tf, p)
                 if length(p_trans) > 2
                     ring = [[Float64(pt[1]), Float64(pt[2])] for pt in p_trans]
+                    for pt in p_trans
+                        push!(all_lngs, pt[1])
+                        push!(all_lats, pt[2])
+                    end
                     if ring[1] != ring[end]
                         push!(ring, ring[1])
                     end
@@ -1781,6 +2152,10 @@ function leaflet_spatial_graph(
         h_trans = transform_polygon(tf, hull_coords)
         if length(h_trans) > 2
             h_ring = [[Float64(pt[1]), Float64(pt[2])] for pt in h_trans]
+            for pt in h_trans
+                push!(all_lngs, pt[1])
+                push!(all_lats, pt[2])
+            end
             if h_ring[1] != h_ring[end]
                 push!(h_ring, h_ring[1])
             end
@@ -1799,6 +2174,8 @@ function leaflet_spatial_graph(
         for (i, pt) in enumerate(pts)
             if length(pt) >= 2 && isfinite(pt[1]) && isfinite(pt[2])
                 pt_trans = transform_point(tf, pt)
+                push!(all_lngs, pt_trans[1])
+                push!(all_lats, pt_trans[2])
                 push!(pts_features, Dict{String, Any}(
                     "type" => "Feature",
                     "properties" => Dict{String, Any}("pt_id" => i),
@@ -1849,6 +2226,7 @@ function leaflet_spatial_graph(
     if (isGeo) {
       L.control.scale({ imperial: false }).addTo(map);
     } else {
+      $(_inverse_transform_js(tf, min_lng, max_lng, min_lat, max_lat))
       var coordControl = L.control({ position: 'bottomleft' });
       coordControl.onAdd = function() {
         var div = L.DomUtil.create('div', 'tethys-plots-coord-indicator');
@@ -1859,9 +2237,8 @@ function leaflet_spatial_graph(
       map.on('mousemove', function(e) {
         var el = document.querySelector('.tethys-plots-coord-indicator');
         if (el) {
-          var origX = (e.latlng.lng - ($(tf.lon_center))) / ($(tf.scale)) + ($(tf.x_mean));
-          var origY = (e.latlng.lat - ($(tf.lat_center))) / ($(tf.scale)) + ($(tf.y_mean));
-          el.innerHTML = 'Planar (x: ' + origX.toFixed(2) + ', y: ' + origY.toFixed(2) + ') [1:1]';
+          var orig = invertTransform(e.latlng.lng, e.latlng.lat);
+          el.innerHTML = 'Planar (x: ' + orig[0].toFixed(2) + ', y: ' + orig[1].toFixed(2) + ') [1:1]';
         }
       });
     }
@@ -1986,7 +2363,11 @@ function leaflet_spatial_graph(; au=nothing, pts=nothing, title="Spatial Partiti
     centroids = hasproperty(au, :centroids) ? au.centroids : (haskey(au, :centroids) ? au[:centroids] : nothing)
     g = hasproperty(au, :graph) ? au.graph : (haskey(au, :graph) ? au[:graph] : nothing)
     hull = hasproperty(au, :hull_coords) ? au.hull_coords : (haskey(au, :hull_coords) ? au[:hull_coords] : nothing)
-    return leaflet_spatial_graph(centroids, g; polygons=polygons, hull_coords=hull, pts=pts, title=title, kwargs...)
+    return leaflet_spatial_graph(
+        centroids, g;
+        polygons = polygons, hull_coords = hull, pts = pts,
+        au = au, title = title, kwargs...
+    )
 end
 
 leaflet_spatial_graph(au::Union{NamedTuple, AbstractDict}; kwargs...) = leaflet_spatial_graph(; au=au, kwargs...)
@@ -2015,12 +2396,19 @@ function leaflet_hsi_map(
     kwargs...
 )::LeafletMap
     polys = hasproperty(au, :polygons) ? au.polygons : au[:polygons]
+    cents = hasproperty(au, :centroids) ? au.centroids : nothing
+    hull = hasproperty(au, :hull_coords) ? au.hull_coords : nothing
     return leaflet_choropleth(
         polys, hsi;
+        au = au,
         title = title,
         cmap = cmap,
         colorbar_label = colorbar_label,
         tooltip_prefix = "Habitat Unit",
+        centroids = cents,
+        hull_coords = hull,
+        show_centroids = show_centroids,
+        show_hull = show_hull,
         kwargs...
     )
 end
@@ -2045,6 +2433,7 @@ function leaflet_diffusion_map(
     diff_vec = diffusion isa Real ? fill(Float64(diffusion), S) : Float64.(diffusion)
     return leaflet_choropleth(
         polys, diff_vec;
+        au = au,
         title = title,
         cmap = cmap,
         colorbar_label = colorbar_label,
@@ -2073,6 +2462,7 @@ function leaflet_residence_time_map(
     polys = hasproperty(au, :polygons) ? au.polygons : au[:polygons]
     return leaflet_choropleth(
         polys, pi_vec;
+        au = au,
         title = title,
         cmap = cmap,
         colorbar_label = colorbar_label,
@@ -2093,11 +2483,30 @@ Generates an interactive Leaflet vector field visualization displaying direction
 advection arrows with speed magnitudes, direction angles, and background choropleth.
 
 # Mathematical Formulation
-Vectors ``\\mathbf{v}_i = (v_x, v_y)_i`` at unit centroids ``\\mathbf{x}_i`` are computed
-from the habitat suitability gradient or the net transition flux:
+For unit centroids ``\\mathbf{x}_i``, HSI values ``H_i``, and the spatial weights
+matrix ``W`` with row semantics ``w_{ij} = W[i, j]``, the drift at unit ``i`` is
 ```math
-\\mathbf{v}_i = v \\sum_{j \\in \\mathcal{N}(i)} w_{ij} f(\\text{HSI}_j - \\text{HSI}_i) \\frac{\\mathbf{x}_j - \\mathbf{x}_i}{\\|\\mathbf{x}_j - \\mathbf{x}_i\\|}
+\\mathbf{v}_i = v \\sum_{\\substack{j \\in \\mathcal{N}(i) \\\\ H_j - H_i > 0}}
+w_{ij} f(H_j - H_i) \\frac{\\mathbf{x}_j - \\mathbf{x}_i}{\\|\\mathbf{x}_j - \\mathbf{x}_i\\|},
 ```
+where only uphill neighbours contribute, so the sum vanishes at local HSI maxima,
+and ``f(\\Delta h)`` is ``\\exp(\\Delta h)`` for `relationship = :exponential`,
+``1 / (1 + \\exp(-4 \\Delta h))`` for `:logistic`, and ``\\Delta h`` for `:linear`.
+When `Gamma` is supplied instead, ``\\mathbf{v}_i = \\sum_j \\Gamma_{ij}
+(\\mathbf{x}_j - \\mathbf{x}_i)`` is the expected one-step Markov displacement.
+`hsi` takes precedence over `Gamma` when both are supplied.
+
+# Arguments
+- `hsi::AbstractVector`: Habitat suitability per unit, used for the gradient
+  drift when `au.W` is available and for the `:hsi` background.
+- `velocity::Real`: Multiplier applied to the HSI-gradient drift; the `Gamma`
+  branch already represents a probability-weighted displacement.
+- `Gamma::AbstractMatrix`: Markov transition matrix used when no HSI gradient
+  is computed.
+- `background::Symbol`: `:hsi` (requires `hsi` and `au.polygons`) or `:polygons`.
+- `relationship::Symbol`: `:exponential`, `:logistic`, or `:linear`.
+- `min_speed_quantile::Real`: Quantile in `[0, 1]` below which arrows are omitted.
+- `arrow_scale::Real`: Multiplicative arrow-length factor.
 """
 function leaflet_advection_arrows(
     au::NamedTuple;
@@ -2118,58 +2527,83 @@ function leaflet_advection_arrows(
     height::String = "650px",
     kwargs...
 )::LeafletMap
-    S = length(au.centroids)
+    cents = au.centroids
+    S = length(cents)
+    for (i, c) in enumerate(cents)
+        if !(length(c) >= 2 && isfinite(c[1]) && isfinite(c[2]))
+            throw(ArgumentError(
+                "centroids[$i] must be a finite (x, y) pair, got $(repr(c))."
+            ))
+        end
+    end
     vx = zeros(Float64, S)
     vy = zeros(Float64, S)
 
     wkt_str = !isnothing(wkt) ? string(wkt) : extract_wkt(au)
     effective_geo = isnothing(wkt_str) && isnothing(is_geo) ? true : is_geo
-    tf = build_coordinate_transformer(au.centroids; wkt = wkt_str, is_geo = effective_geo)
+    tf = build_coordinate_transformer(cents; wkt = wkt_str, is_geo = effective_geo)
+
+    if !(relationship in (:exponential, :logistic, :linear))
+        throw(ArgumentError(
+            "relationship must be :exponential, :logistic, or :linear, got " *
+            "$(repr(relationship))."
+        ))
+    end
+    if arrow_scale < 0.0
+        throw(ArgumentError("arrow_scale must be non-negative, got $arrow_scale."))
+    end
 
     mode_label = "Advective Drift"
     if !isnothing(hsi) && hasproperty(au, :W) && !isnothing(au.W)
-        mode_label = "Habitat Gradient-Ascent Drift"
         W = au.W
-        rows = rowvals(W)
-        vals = nonzeros(W)
+        size(W) == (S, S) || throw(DimensionMismatch(
+            "Spatial weights matrix W has size $(size(W)); expected ($S, $S)."
+        ))
+        length(hsi) == S || throw(DimensionMismatch(
+            "length(hsi) ($(length(hsi))) must match the number of centroids ($S)."
+        ))
+        mode_label = "Habitat Gradient-Ascent Drift"
         hsi_vec = Float64.(hsi)
+        w_rows, w_cols, w_vals = _weight_triplets(W)
 
-        for i in 1:S
-            ci = au.centroids[i]
-            for j_idx in nzrange(W, i)
-                j = rows[j_idx]
-                i == j && continue
-                cj = au.centroids[j]
-                dh = hsi_vec[j] - hsi_vec[i]
-                if dh > 0.0
-                    dx = cj[1] - ci[1]
-                    dy = cj[2] - ci[2]
-                    dist = sqrt(dx^2 + dy^2) + 1e-9
-                    weight = if relationship == :exponential
-                        vals[j_idx] * exp(dh)
-                    elseif relationship == :logistic
-                        vals[j_idx] / (1.0 + exp(-4.0 * dh))
-                    else
-                        vals[j_idx] * dh
-                    end
-                    vx[i] += weight * (dx / dist)
-                    vy[i] += weight * (dy / dist)
-                end
+        # Row semantics: entry W[i, j] weights the displacement x_j - x_i.
+        for k in eachindex(w_vals)
+            i, j = w_rows[k], w_cols[k]
+            i == j && continue
+            w_ij = w_vals[k]
+            dh = hsi_vec[j] - hsi_vec[i]
+            # Units with non-finite HSI contribute no drift.
+            isfinite(dh) || continue
+            dh > 0.0 || continue
+            dx = cents[j][1] - cents[i][1]
+            dy = cents[j][2] - cents[i][2]
+            dist = sqrt(dx^2 + dy^2)
+            dist > 0.0 || continue
+            weight = if relationship == :exponential
+                w_ij * exp(dh)
+            elseif relationship == :logistic
+                w_ij / (1.0 + exp(-4.0 * dh))
+            else
+                w_ij * dh
             end
+            vx[i] += weight * (dx / dist)
+            vy[i] += weight * (dy / dist)
         end
         vx .*= Float64(velocity)
         vy .*= Float64(velocity)
     elseif !isnothing(Gamma)
         mode_label = "Markov Expected Displacement"
-        for i in 1:S
-            ci = au.centroids[i]
-            for j in 1:S
-                i == j && continue
-                cj = au.centroids[j]
-                p_ij = Gamma[i, j]
-                vx[i] += p_ij * (cj[1] - ci[1])
-                vy[i] += p_ij * (cj[2] - ci[2])
-            end
+        size(Gamma) == (S, S) || throw(DimensionMismatch(
+            "Transition matrix Gamma has size $(size(Gamma)); expected ($S, $S)."
+        ))
+        for i in 1:S, j in 1:S
+            i == j && continue
+            p_ij = Gamma[i, j]
+            isfinite(p_ij) || throw(ArgumentError(
+                "Transition matrix Gamma must be finite; found Gamma[$i, $j] = $p_ij."
+            ))
+            vx[i] += p_ij * (cents[j][1] - cents[i][1])
+            vy[i] += p_ij * (cents[j][2] - cents[i][2])
         end
     end
 
@@ -2180,17 +2614,10 @@ function leaflet_advection_arrows(
     if min_speed_quantile < 0.0 || min_speed_quantile > 1.0
         throw(ArgumentError("min_speed_quantile must reside within [0.0, 1.0], got $(min_speed_quantile)"))
     end
-    q_val = min(Float64(min_speed_quantile), 0.5)
+    q_val = Float64(min_speed_quantile)
     speed_cutoff = max_sp > 1e-12 ? quantile(finite_speeds, q_val) : 0.0
 
-    # Determine average nearest centroid spacing
-    dists = Float64[]
-    for i in 1:min(S, 25)
-        ci = au.centroids[i]
-        nn_d = minimum([sqrt((cj[1]-ci[1])^2 + (cj[2]-ci[2])^2) for (j, cj) in enumerate(au.centroids) if j != i])
-        push!(dists, nn_d)
-    end
-    avg_spacing = !isempty(dists) ? mean(dists) : 1.0
+    avg_spacing = _mean_nearest_spacing(cents)
     scale_fac = max_sp > 1e-12 ? (avg_spacing * 0.7 * arrow_scale) / max_sp : 1.0
 
     # Build Vectors GeoJSON in transformed coordinates
@@ -2201,11 +2628,16 @@ function leaflet_advection_arrows(
     for i in 1:S
         sp = speeds[i]
         if isfinite(sp) && sp >= speed_cutoff && max_sp > 1e-12
-            c0_trans = transform_point(tf, au.centroids[i])
-            dx_trans = vx[i] * scale_fac * tf.scale
-            dy_trans = vy[i] * scale_fac * tf.scale
-            x1, y1 = c0_trans[1] + dx_trans, c0_trans[2] + dy_trans
-            ang_deg = rad2deg(atan(vy[i], vx[i]))
+            c0 = cents[i]
+            c0_trans = transform_point(tf, c0)
+            # The step is in source units (e.g. metres); both endpoints are
+            # transformed so the shaft is expressed in WGS84 degree offsets.
+            p1 = (c0[1] + vx[i] * scale_fac, c0[2] + vy[i] * scale_fac)
+            c1_trans = transform_point(tf, p1)
+            dx_trans = c1_trans[1] - c0_trans[1]
+            dy_trans = c1_trans[2] - c0_trans[2]
+            x1, y1 = c1_trans[1], c1_trans[2]
+            ang_deg = rad2deg(atan(dy_trans, dx_trans))
             rot_deg = 90.0 - ang_deg
             sp_str = _format_scalar(sp)
             ang_rounded = round(ang_deg, digits = 1)
@@ -2257,13 +2689,35 @@ function leaflet_advection_arrows(
     bases_collection = _to_json(Dict{String, Any}("type" => "FeatureCollection", "features" => bases_features))
 
     # Background Base Map (HSI or Polygons)
-    base_map = if background == :hsi && !isnothing(hsi) && hasproperty(au, :polygons)
-        leaflet_hsi_map(hsi, au; title=title, cmap=cmap, wkt=wkt_str, is_geo=is_geo, dark_mode=dark_mode, width=width, height=height)
-    elseif hasproperty(au, :polygons)
-        polys = au.polygons
-        leaflet_choropleth(polys, fill(0.5, length(polys)); au=au, title=title, wkt=wkt_str, is_geo=is_geo, dark_mode=dark_mode, width=width, height=height)
+    if !(background in (:hsi, :polygons))
+        throw(ArgumentError(
+            "background must be :hsi or :polygons, got $(repr(background))."
+        ))
+    end
+    if background == :hsi && isnothing(hsi)
+        throw(ArgumentError(
+            "background = :hsi requires `hsi`; supply hsi or set background = :polygons."
+        ))
+    end
+    has_polys = hasproperty(au, :polygons) && !isnothing(au.polygons)
+    if !has_polys
+        throw(ArgumentError(
+            "leaflet_advection_arrows requires au to provide :polygons for the " *
+            "background map."
+        ))
+    end
+    base_map = if background == :hsi
+        leaflet_hsi_map(
+            hsi, au; title=title, cmap=cmap, wkt=wkt_str, is_geo=is_geo,
+            dark_mode=dark_mode, width=width, height=height
+        )
     else
-        leaflet_spatial_graph(au.centroids, nothing; au=au, title=title, wkt=wkt_str, is_geo=is_geo, dark_mode=dark_mode, width=width, height=height)
+        polys = au.polygons
+        leaflet_choropleth(
+            polys, fill(0.5, length(polys)); au=au, title=title,
+            wkt=wkt_str, is_geo=is_geo, dark_mode=dark_mode,
+            width=width, height=height
+        )
     end
 
     arrow_color_js = _to_json(arrow_color)
@@ -2332,13 +2786,41 @@ function leaflet_advection_arrows(
       }
     }).addTo(map);
 
-    if (typeof overlayLayers !== 'undefined') {
-      var vectorGroup = L.featureGroup([arrowLayer, headIconLayer, baseLayer]);
-      overlayLayers["Advection Vectors"] = vectorGroup;
-    }
+    var vectorGroup = L.featureGroup([arrowLayer, headIconLayer, baseLayer]).addTo(map);
+
+    // Dedicated toggle: the base map's layers control has already been
+    // constructed by the time this block runs, so a separate control is used
+    // instead of registering into its overlay object after the fact.
+    var AdvectionToggle = L.Control.extend({
+      options: { position: 'topright' },
+      onAdd: function() {
+        var div = L.DomUtil.create('div', 'leaflet-control-layers tethys-plots-arrow-toggle');
+        div.innerHTML = '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;">' +
+          '<input type="checkbox" checked> Advection Vectors</label>';
+        L.DomEvent.disableClickPropagation(div);
+        var checkbox = div.querySelector('input');
+        checkbox.addEventListener('change', function() {
+          if (checkbox.checked) {
+            map.addLayer(vectorGroup);
+          } else {
+            map.removeLayer(vectorGroup);
+          }
+        });
+        return div;
+      }
+    });
+    map.addControl(new AdvectionToggle());
     """
 
-    html_modified = replace(base_map.html, "</script>\n</body>" => arrow_inject_js * "\n</script>\n</body>")
+    inject_anchor = "</script>\n</body>"
+    if !occursin(inject_anchor, base_map.html)
+        throw(ErrorException(
+            "Could not locate the script-closing anchor for the advection layer injection."
+        ))
+    end
+    html_modified = replace(
+        base_map.html, inject_anchor => arrow_inject_js * "\n" * inject_anchor
+    )
     return LeafletMap(html_modified, title=title, width=width, height=height,
                       metadata=Dict(:n_arrows=>length(arrows_features), :max_speed=>max_sp, :is_geo=>base_map.metadata[:is_geo], :wkt=>wkt_str))
 end
@@ -2381,6 +2863,43 @@ function leaflet_spacetime_map(
     wkt_str = !isnothing(wkt) ? string(wkt) : extract_wkt(au)
     effective_geo = isnothing(wkt_str) && isnothing(is_geo) ? true : is_geo
 
+    if isempty(unique_t)
+        throw(ArgumentError("unique_t must contain at least one time step."))
+    end
+    if !allunique(unique_t)
+        throw(ArgumentError("unique_t must not contain duplicate time steps."))
+    end
+    for t_val in unique_t
+        if !haskey(st_slice_data, t_val)
+            throw(ArgumentError(
+                "st_slice_data has no entry for time step $(repr(t_val))."
+            ))
+        end
+        v = st_slice_data[t_val]
+        if !(v isa AbstractVector)
+            throw(ArgumentError(
+                "st_slice_data[$(repr(t_val))] must be an AbstractVector, got $(typeof(v))."
+            ))
+        end
+        if length(v) != n_poly
+            throw(DimensionMismatch(
+                "st_slice_data[$(repr(t_val))] has length $(length(v)); expected $n_poly."
+            ))
+        end
+        for (k, val) in enumerate(v)
+            if !(val isa Real) && !ismissing(val)
+                throw(ArgumentError(
+                    "st_slice_data[$(repr(t_val))][$k] must be Real or missing, " *
+                    "got $(typeof(val))."
+                ))
+            end
+        end
+    end
+    extra_keys = [k for k in keys(st_slice_data) if !(k in unique_t)]
+    if !isempty(extra_keys)
+        @warn "st_slice_data contains time steps absent from unique_t: $(extra_keys)."
+    end
+
     # Collect all polygon coordinates for transformer
     all_raw_pts = Tuple{Float64, Float64}[]
     for p in polys, pt in p
@@ -2394,10 +2913,11 @@ function leaflet_spacetime_map(
     # Compute global min and max across all time slices
     all_vals = Float64[]
     has_missing = false
-    for (_, v) in pairs(st_slice_data)
-        for val in v
-            if isfinite(val)
-                push!(all_vals, float(val))
+    for t_val in unique_t
+        for val in st_slice_data[t_val]
+            fv = ismissing(val) ? NaN : Float64(val)
+            if isfinite(fv)
+                push!(all_vals, fv)
             else
                 has_missing = true
             end
@@ -2405,7 +2925,7 @@ function leaflet_spacetime_map(
     end
     vmin = !isempty(all_vals) ? (length(all_vals) > 1 ? quantile(all_vals, 0.02) : minimum(all_vals)) : 0.0
     vmax = !isempty(all_vals) ? (length(all_vals) > 1 ? quantile(all_vals, 0.98) : maximum(all_vals)) : 1.0
-    abs(vmax - vmin) < 1e-12 && (vmax = vmin + 1.0)
+    is_constant = abs(vmax - vmin) < 1e-12
 
     # Convert polygons to transformed GeoJSON
     features = Vector{Dict{String, Any}}()
@@ -2442,11 +2962,16 @@ function leaflet_spacetime_map(
 
     # Encode time slices matrix as safe JSON (non-finite values -> null)
     time_keys_str = [string(t) for t in unique_t]
+    if !allunique(time_keys_str)
+        throw(ArgumentError(
+            "unique_t entries must stringify uniquely; got $(time_keys_str)."
+        ))
+    end
     slice_dict = Dict{String, Any}()
     for t_val in unique_t
-        v_vec = get(st_slice_data, t_val, zeros(Float64, n_poly))
+        v_vec = [ismissing(v) ? NaN : Float64(v) for v in st_slice_data[t_val]]
         color_arr = [_map_val_to_hex(v_vec[k], vmin, vmax, cs) for k in 1:n_poly]
-        val_arr = [isfinite(v) ? Float64(v) : nothing for v in v_vec]
+        val_arr = [isfinite(v) ? v : nothing for v in v_vec]
         val_str_arr = [_format_scalar(v) for v in v_vec]
         slice_dict[string(t_val)] = Dict{String, Any}(
             "vals" => val_arr,
@@ -2462,7 +2987,8 @@ function leaflet_spacetime_map(
     min_lng = !isempty(all_lngs) ? minimum(all_lngs) : -1.0
     max_lng = !isempty(all_lngs) ? maximum(all_lngs) : 1.0
 
-    gradient_css = _css_gradient_from_palette(palette)
+    gradient_css = is_constant ?
+        _rgb_to_hex(get(cs, 0.5)) : _css_gradient_from_palette(palette)
     map_id = "tethys_plots_spacetime_" * _fnv1a_hex(string(title, "|", n_poly, "|", length(unique_t)))
 
     extra_css = """
@@ -2515,6 +3041,7 @@ function leaflet_spacetime_map(
     if (isGeo) {
       L.control.scale({ imperial: false }).addTo(map);
     } else {
+      $(_inverse_transform_js(tf, min_lng, max_lng, min_lat, max_lat))
       var coordControl = L.control({ position: 'bottomleft' });
       coordControl.onAdd = function() {
         var div = L.DomUtil.create('div', 'tethys-plots-coord-indicator');
@@ -2525,9 +3052,8 @@ function leaflet_spacetime_map(
       map.on('mousemove', function(e) {
         var el = document.querySelector('.tethys-plots-coord-indicator');
         if (el) {
-          var origX = (e.latlng.lng - ($(tf.lon_center))) / ($(tf.scale)) + ($(tf.x_mean));
-          var origY = (e.latlng.lat - ($(tf.lat_center))) / ($(tf.scale)) + ($(tf.y_mean));
-          el.innerHTML = 'Planar (x: ' + origX.toFixed(2) + ', y: ' + origY.toFixed(2) + ') [1:1]';
+          var orig = invertTransform(e.latlng.lng, e.latlng.lat);
+          el.innerHTML = 'Planar (x: ' + orig[0].toFixed(2) + ', y: ' + orig[1].toFixed(2) + ') [1:1]';
         }
       });
     }
@@ -2678,7 +3204,7 @@ end
         centroids::Union{Nothing, AbstractVector} = nothing,
         output_html::Union{Nothing, AbstractString} = nothing,
         title::String = "TethysPlots Migratory Current Density & Ecological Pinch-Points",
-        colormap::Symbol = :inferno,
+        colormap = :inferno,
         dark_mode::Bool = true,
         width::String = "100%",
         height::String = "750px",
@@ -2687,13 +3213,34 @@ end
 
 Constructs a standalone interactive Leaflet visualization displaying the population-level
 migratory current density field and critical ecological pinch-points across the mesh.
+Mesh coordinates are transformed to WGS84 when `mesh` declares a CRS
+(`:wkt`, `:crs`, `:proj`, `:projection`, or `:coord_sys`); otherwise they are
+interpreted as geographic longitude/latitude.
+
+# Arguments
+- `mesh::NamedTuple`: Spatial units providing `:polygons` (or `:poly`,
+  `:polygons_lonlat`, `:polygons_km`) and optionally matching centroids and a CRS.
+- `current_density::AbstractVector{<:Real}`: Flux value per mesh unit; its length
+  must equal the number of polygons.
+- `pinch_mask::Union{Nothing, AbstractVector{Bool}}`: Bottleneck flags, one per
+  unit when supplied.
+- `pinch_score::Union{Nothing, AbstractVector{<:Real}}`: Optional bottleneck
+  scores, one per unit when supplied.
+- `centroids::Union{Nothing, AbstractVector}`: Optional centroid override; its
+  length must equal the number of polygons.
+- `output_html`: Optional destination path; a `.html` extension is appended when
+  absent and missing parent directories are created.
+- `title::String`, `legend_title::String`: Map and legend titles.
+- `colormap`: Color specification accepted by `_get_cscheme` (`Symbol`,
+  `ColorSchemes.ColorScheme`, or vector of hex strings).
+- `dark_mode::Bool`, `width::String`, `height::String`: Layout options.
 
 # Visual Design
-- Polygons are filled with a continuous color ramp (`:inferno`, `:plasma`, `:turbo`)
-  reflecting migratory current density flux ``J_i``.
+- Polygons are filled with a continuous color ramp reflecting migratory current
+  density flux ``J_i``.
 - Critical bottleneck cells (`pinch_mask .== true`) are emphasized with glowing borders.
-- Interactive popups display polygon ID, current density, bottleneck status, and coordinates.
-- Includes a floating stats HUD and toggleable pinch-point filter.
+- Interactive popups display polygon ID, current density, bottleneck status, and pinch score.
+- Includes a floating stats HUD and a button that filters the map to pinch-points only.
 """
 
 function leaflet_current_density_map(
@@ -2710,17 +3257,18 @@ function leaflet_current_density_map(
     height::String = "750px",
     legend_title::String = "Current Density (J)"
 )
-    polys_raw = if hasproperty(mesh, :polygons)
-        mesh.polygons
+    poly_source = if hasproperty(mesh, :polygons)
+        :polygons
     elseif hasproperty(mesh, :poly)
-        mesh.poly
+        :poly
     elseif hasproperty(mesh, :polygons_lonlat)
-        mesh.polygons_lonlat
+        :polygons_lonlat
     elseif hasproperty(mesh, :polygons_km)
-        mesh.polygons_km
+        :polygons_km
     else
-        error("mesh must provide :polygons, :poly, or :polygons_lonlat")
+        error("mesh must provide :polygons, :poly, :polygons_lonlat, or :polygons_km")
     end
+    polys_raw = getproperty(mesh, poly_source)
 
     S = length(polys_raw)
     if length(current_density) != S
@@ -2729,16 +3277,38 @@ function leaflet_current_density_map(
         ))
     end
 
-    cents_raw = if !isnothing(centroids) && length(centroids) == S
-        centroids
-    elseif hasproperty(mesh, :centroids) && length(mesh.centroids) == S
-        mesh.centroids
-    elseif hasproperty(mesh, :centroids_lonlat) && length(mesh.centroids_lonlat) == S
-        mesh.centroids_lonlat
-    elseif hasproperty(mesh, :centroids_km) && length(mesh.centroids_km) == S
-        mesh.centroids_km
+    wkt_str = extract_wkt(mesh)
+    all_raw_pts = Tuple{Float64, Float64}[]
+    for poly in polys_raw, pt in poly
+        if length(pt) >= 2 && isfinite(pt[1]) && isfinite(pt[2])
+            push!(all_raw_pts, (float(pt[1]), float(pt[2])))
+        end
+    end
+    tf = build_coordinate_transformer(
+        all_raw_pts; wkt = wkt_str, is_geo = isnothing(wkt_str) ? true : nothing
+    )
+
+    centroid_candidates = if poly_source == :polygons_lonlat
+        (:centroids_lonlat, :centroids)
+    elseif poly_source == :polygons_km
+        (:centroids_km, :centroids)
     else
-        fill([NaN, NaN], S)
+        (:centroids, :centroids_lonlat, :centroids_km)
+    end
+    cents_raw = if !isnothing(centroids)
+        length(centroids) == S || throw(DimensionMismatch(
+            "centroids length $(length(centroids)) must match mesh units $S"
+        ))
+        centroids
+    else
+        found = nothing
+        for k in centroid_candidates
+            if hasproperty(mesh, k) && length(getproperty(mesh, k)) == S
+                found = getproperty(mesh, k)
+                break
+            end
+        end
+        found
     end
 
     cs = _get_cscheme(colormap)
@@ -2749,19 +3319,37 @@ function leaflet_current_density_map(
     min_d = !isempty(finite_dens) ? minimum(finite_dens) : 0.0
     has_missing = length(finite_dens) < S
 
-    has_pinch = !isnothing(pinch_mask) && length(pinch_mask) == S
-    pinch_bools = has_pinch ? pinch_mask : fill(false, S)
-    n_pinch = sum(pinch_bools)
+    if !isnothing(pinch_mask) && length(pinch_mask) != S
+        throw(DimensionMismatch(
+            "pinch_mask length $(length(pinch_mask)) must match mesh units $S"
+        ))
+    end
+    pinch_bools = isnothing(pinch_mask) ? fill(false, S) : collect(Bool, pinch_mask)
+    n_pinch = count(identity, pinch_bools)
+
+    if !isnothing(pinch_score) && length(pinch_score) != S
+        throw(DimensionMismatch(
+            "pinch_score length $(length(pinch_score)) must match mesh units $S"
+        ))
+    end
 
     # Convert polygons to GeoJSON FeatureCollection via structured dicts
     features = Vector{Dict{String, Any}}()
+    all_lngs = Float64[]
+    all_lats = Float64[]
     for i in 1:S
         poly = polys_raw[i]
         length(poly) < 3 && continue
+        p_trans = transform_polygon(tf, poly)
+        length(p_trans) < 3 && continue
         ring = [
             [round(Float64(pt[1]), digits = 6), round(Float64(pt[2]), digits = 6)]
-            for pt in poly
+            for pt in p_trans
         ]
+        for pt in p_trans
+            push!(all_lngs, Float64(pt[1]))
+            push!(all_lats, Float64(pt[2]))
+        end
         if ring[1] != ring[end]
             push!(ring, ring[1])
         end
@@ -2770,7 +3358,7 @@ function leaflet_current_density_map(
         col = _map_val_to_hex(d_val, min_d, max_d, cs)
         is_p = pinch_bools[i]
         p_str = is_p ? "CRITICAL PINCH-POINT" : "Normal Corridor"
-        ps_str = if !isnothing(pinch_score) && length(pinch_score) == S
+        ps_str = if !isnothing(pinch_score)
             _format_scalar(Float64(pinch_score[i]))
         else
             "N/A"
@@ -2797,10 +3385,17 @@ function leaflet_current_density_map(
         "type" => "FeatureCollection", "features" => features
     ))
 
-    all_lons = [Float64(c[1]) for c in cents_raw if isfinite(c[1])]
-    all_lats = [Float64(c[2]) for c in cents_raw if isfinite(c[2])]
-    mid_lon = !isempty(all_lons) ? (minimum(all_lons) + maximum(all_lons)) / 2.0 : -60.0
-    mid_lat = !isempty(all_lats) ? (minimum(all_lats) + maximum(all_lats)) / 2.0 : 45.0
+    if !isnothing(cents_raw)
+        for c in cents_raw
+            if length(c) >= 2 && isfinite(c[1]) && isfinite(c[2])
+                ct = transform_point(tf, c)
+                push!(all_lngs, ct[1])
+                push!(all_lats, ct[2])
+            end
+        end
+    end
+    mid_lon = !isempty(all_lngs) ? (minimum(all_lngs) + maximum(all_lngs)) / 2.0 : 0.0
+    mid_lat = !isempty(all_lats) ? (minimum(all_lats) + maximum(all_lats)) / 2.0 : 0.0
 
     grad_css = _css_gradient_from_palette(pal)
     min_str = _format_scalar(min_d)
@@ -2816,7 +3411,9 @@ function leaflet_current_density_map(
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>$safe_title</title>
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+        crossorigin="" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet"
@@ -2838,10 +3435,9 @@ function leaflet_current_density_map(
       font-family: var(--font-main);
       background-color: var(--bg-main);
       color: var(--text-main);
-      height: 100vh;
+      min-height: 100vh;
       display: flex;
       flex-direction: column;
-      overflow: hidden;
     }
     .tethys-plots-header {
       background: var(--panel-bg);
@@ -2871,8 +3467,8 @@ function leaflet_current_density_map(
     }
     .tethys-plots-map-container {
       position: relative;
-      flex: 1;
-      width: 100%;
+      width: $width;
+      height: $height;
     }
     #density_map {
       width: 100%;
@@ -2979,8 +3575,8 @@ function leaflet_current_density_map(
         <span style="color: var(--text-muted);">Critical Pinch-Points:</span>
         <span class="tethys-plots-stat-val" style="color: #38bdf8;">$n_pinch</span>
       </div>
-      <button id="toggle_pinch_btn" class="tethys-plots-toggle-btn">
-        Toggle Pinch-Point Highlight
+      <button id="toggle_pinch_btn" class="tethys-plots-toggle-btn"$(n_pinch == 0 ? " disabled" : "")>
+        Filter Pinch-Points Only
       </button>
     </div>
 
@@ -2995,7 +3591,9 @@ function leaflet_current_density_map(
     </div>
   </div>
 
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+          crossorigin=""></script>
   <script>
     var map = L.map('density_map', {
       center: [$mid_lat, $mid_lon],
@@ -3010,20 +3608,16 @@ function leaflet_current_density_map(
     }).addTo(map);
 
     var rawGeojson = $geojson_str;
-    var showPinchHighlight = true;
+    var pinchOnly = false;
 
     function getFeatureStyle(feature) {
       var isP = feature.properties.is_pinch;
-      var strokeColor = (isP && showPinchHighlight) ? '#06b6d4' : '#1e293b';
-      var strokeWeight = (isP && showPinchHighlight) ? 2.5 : 0.6;
-      var strokeOpacity = (isP && showPinchHighlight) ? 0.95 : 0.4;
-
       return {
         fillColor: feature.properties.fill_color,
         fillOpacity: 0.82,
-        color: strokeColor,
-        weight: strokeWeight,
-        opacity: strokeOpacity
+        color: isP ? '#06b6d4' : '#1e293b',
+        weight: isP ? 2.5 : 0.6,
+        opacity: isP ? 0.95 : 0.4
       };
     }
 
@@ -3066,21 +3660,32 @@ function leaflet_current_density_map(
       }
     }).addTo(map);
 
-    try {
-      map.fitBounds(geojsonLayer.getBounds(), { padding: [20, 20] });
-    } catch(e) {}
+    var initialBounds = geojsonLayer.getBounds();
+    if (initialBounds.isValid()) {
+      map.fitBounds(initialBounds, { padding: [20, 20] });
+    }
 
     document.getElementById('toggle_pinch_btn').onclick = function() {
-      showPinchHighlight = !showPinchHighlight;
-      geojsonLayer.setStyle(getFeatureStyle);
-      this.innerText = showPinchHighlight ? "Hide Pinch Highlights" : "Highlight Pinch-Points";
+      pinchOnly = !pinchOnly;
+      var others = [];
+      geojsonLayer.eachLayer(function(layer) {
+        if (!layer.feature.properties.is_pinch) others.push(layer);
+      });
+      for (var k = 0; k < others.length; k++) {
+        if (pinchOnly) {
+          geojsonLayer.removeLayer(others[k]);
+        } else {
+          geojsonLayer.addLayer(others[k]);
+        }
+      }
+      this.innerText = pinchOnly ? "Show All Units" : "Filter Pinch-Points Only";
     };
   </script>
 </body>
 </html>"""
 
     if !isnothing(output_html)
-        write(output_html, html_content)
+        save_html(html_content, output_html)
     end
 
     return LeafletMap(
@@ -3088,7 +3693,10 @@ function leaflet_current_density_map(
         title=title,
         width=width,
         height=height,
-        metadata=Dict(:n_units=>S, :n_pinch=>n_pinch, :max_density=>max_d)
+        metadata=Dict(
+            :n_units => S, :n_pinch => n_pinch, :max_density => max_d,
+            :is_geo => tf.is_geo, :wkt => wkt_str
+        )
     )
 end
 
@@ -3145,8 +3753,21 @@ function leaflet_hydrodynamic_dashboard(
         ))
     end
 
-    first_mat = getproperty(hydro_data, avail_vars[1])
-    n_z = ndims(first_mat) >= 2 ? size(first_mat, 2) : 1
+    field_depths = Dict{Symbol, Int}()
+    for v in avail_vars
+        mat = getproperty(hydro_data, v)
+        ndims(mat) <= 2 || throw(ArgumentError(
+            "$(v) must be a vector or a matrix, got $(ndims(mat)) dimensions."
+        ))
+        field_depths[v] = ndims(mat) >= 2 ? size(mat, 2) : 1
+    end
+    n_z = maximum(values(field_depths))
+    if any(d -> d != n_z, values(field_depths))
+        throw(DimensionMismatch(
+            "All hydrodynamic fields must share the same depth dimension ($n_z); got " *
+            join(["$(v) => $(field_depths[v])" for v in avail_vars], ", ") * "."
+        ))
+    end
     z_coords = if hasproperty(hydro_data, :depth_levels)
         collect(Float64, hydro_data.depth_levels)
     elseif hasproperty(hydro_data, :depths_vec)
@@ -3207,6 +3828,13 @@ function leaflet_hydrodynamic_dashboard(
                 "Spatial dimension of $(v_sym) ($(size(mat, 1))) must match polygon count ($n_poly)."
             ))
         end
+        depth_i = ndims(mat) >= 2 ? size(mat, 2) : 1
+        if depth_i != n_z
+            throw(DimensionMismatch(
+                "Depth dimension of $(v_sym) ($depth_i) must match the dashboard depth " *
+                "dimension ($n_z)."
+            ))
+        end
         v_cmap = if !isnothing(cmap)
             cmap
         elseif v_sym in (:temperature, :temp)
@@ -3220,29 +3848,48 @@ function leaflet_hydrodynamic_dashboard(
         end
         cs = _get_cscheme(v_cmap)
         pal = _sample_cscheme_hex(cs; n = 256)
-        all_fin = Float64[Float64(x) for x in mat if isfinite(x)]
+        all_fin = Float64[]
+        for x in mat
+            if ismissing(x)
+                continue
+            elseif x isa Real
+                isfinite(x) && push!(all_fin, Float64(x))
+            else
+                throw(ArgumentError(
+                    "$(v_sym) must contain Real or missing values, got $(typeof(x))."
+                ))
+            end
+        end
         vmin = isempty(all_fin) ? 0.0 : (length(all_fin) > 1 ? quantile(all_fin, 0.02) : minimum(all_fin))
         vmax = isempty(all_fin) ? 1.0 : (length(all_fin) > 1 ? quantile(all_fin, 0.98) : maximum(all_fin))
-        abs(vmax - vmin) < 1e-12 && (vmax = vmin + 1.0)
-        has_miss = length(all_fin) < length(mat)
+        is_const = abs(vmax - vmin) < 1e-12
 
         slices = Vector{Dict{String, Any}}()
         for zi in 1:n_z
             col_vec = ndims(mat) >= 2 ? vec(mat[:, zi]) : vec(mat)
             push!(slices, Dict{String, Any}(
-                "vals" => [isfinite(x) ? Float64(x) : nothing for x in col_vec],
-                "val_strs" => [_format_scalar(x) for x in col_vec],
-                "colors" => [_map_val_to_hex(x, vmin, vmax, cs) for x in col_vec]
+                "vals" => [
+                    (x isa Real && isfinite(x)) ? Float64(x) : nothing
+                    for x in col_vec
+                ],
+                "val_strs" => [_format_scalar_maybe(x) for x in col_vec],
+                "colors" => [
+                    (x isa Real && isfinite(x)) ?
+                        _map_val_to_hex(x, vmin, vmax, cs) : "#64748b"
+                    for x in col_vec
+                ],
+                "has_missing" => any(x -> !(x isa Real && isfinite(x)), col_vec)
             ))
         end
 
         hydro_dict[string(v_sym)] = Dict{String, Any}(
             "label" => string(v_sym),
-            "gradient" => _css_gradient_from_palette(pal),
+            "gradient" => is_const ?
+                _rgb_to_hex(get(cs, 0.5)) : _css_gradient_from_palette(pal),
             "vmin_lbl" => _format_scalar(vmin),
             "vmid_lbl" => _format_scalar((vmin + vmax) / 2.0),
             "vmax_lbl" => _format_scalar(vmax),
-            "has_missing" => has_miss,
+            "has_missing" => any(s -> s["has_missing"], slices),
             "slices" => slices
         )
     end
@@ -3357,7 +4004,7 @@ function leaflet_hydrodynamic_dashboard(
         }
       }
       if (legendDiv) {
-        var noDataHtml = vObj.has_missing
+        var noDataHtml = sl.has_missing
           ? '<div class="tethys-plots-nodata-row"><span class="tethys-plots-nodata-swatch"></span><span>No data</span></div>'
           : '';
         legendDiv.innerHTML = '<div class="tethys-plots-legend-title">' + escapeHtml(vObj.label) + '</div>' +
@@ -3452,23 +4099,39 @@ function leaflet_particle_tracks(
         for i in 1:n_indiv
             tr = Tuple{Float64, Float64}[]
             for t in 1:n_steps
-                u = Int(paths[i, t])
-                if 1 <= u <= length(cents)
-                    c = cents[u]
-                    if isfinite(c[1]) && isfinite(c[2])
-                        push!(tr, (Float64(c[1]), Float64(c[2])))
-                    end
+                idx_val = paths[i, t]
+                if !(idx_val isa Real) || !isinteger(idx_val)
+                    throw(ArgumentError(
+                        "paths[$i, $t] must be an integer unit index, got $(repr(idx_val))."
+                    ))
                 end
+                u = Int(idx_val)
+                if !(1 <= u <= length(cents))
+                    throw(ArgumentError(
+                        "paths[$i, $t] = $u is outside the valid unit range " *
+                        "1:$(length(cents))."
+                    ))
+                end
+                c = cents[u]
+                if !(length(c) >= 2 && isfinite(c[1]) && isfinite(c[2]))
+                    throw(ArgumentError(
+                        "centroids[$u] must be a finite (x, y) pair, got $(repr(c))."
+                    ))
+                end
+                push!(tr, (Float64(c[1]), Float64(c[2])))
             end
             push!(tracks_raw, tr)
         end
     elseif paths isa AbstractVector && !isempty(paths) && !(paths[1] isa Number)
-        for tr_in in paths
+        for (i, tr_in) in enumerate(paths)
             tr = Tuple{Float64, Float64}[]
-            for pt in tr_in
-                if length(pt) >= 2 && isfinite(pt[1]) && isfinite(pt[2])
-                    push!(tr, (Float64(pt[1]), Float64(pt[2])))
+            for (t, pt) in enumerate(tr_in)
+                if !(length(pt) >= 2 && isfinite(pt[1]) && isfinite(pt[2]))
+                    throw(ArgumentError(
+                        "paths[$i][$t] must be a finite (x, y) pair, got $(repr(pt))."
+                    ))
                 end
+                push!(tr, (Float64(pt[1]), Float64(pt[2])))
             end
             push!(tracks_raw, tr)
         end
@@ -3496,6 +4159,12 @@ function leaflet_particle_tracks(
 
     cs = _get_cscheme(cmap)
     n_tracks = length(tracks_raw)
+    if !isnothing(labels) && length(labels) != n_tracks
+        throw(DimensionMismatch(
+            "length(labels) ($(length(labels))) must match the number of tracks " *
+            "($n_tracks)."
+        ))
+    end
     track_features = Vector{Dict{String, Any}}()
     endpoint_features = Vector{Dict{String, Any}}()
     all_lats, all_lngs = Float64[], Float64[]
@@ -3514,7 +4183,7 @@ function leaflet_particle_tracks(
         else
             _rgb_to_hex(get(cs, (i - 1) / (n_tracks - 1)))
         end
-        lbl = (!isnothing(labels) && i <= length(labels)) ? string(labels[i]) : "Track #$i"
+        lbl = isnothing(labels) ? "Track #$i" : string(labels[i])
 
         if length(pts_t) >= 2
             push!(track_features, Dict{String, Any}(

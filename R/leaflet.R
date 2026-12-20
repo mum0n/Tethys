@@ -10,23 +10,78 @@
 # ------------------------------------------------------------------
 
 .json_escape = function(x) {
-  x = gsub("\\\\", "\\\\\\\\", x)
-  x = gsub("\"", "\\\\\"", x)
-  x = gsub("\n", "\\\\n", x)
-  x = gsub("\r", "\\\\r", x)
-  gsub("\t", "\\\\t", x)
+  vapply(x, function(s) {
+    if (is.na(s)) return("")
+    chars = strsplit(s, "")[[1]]
+    paste(vapply(chars, function(ch) {
+      cp = utf8ToInt(ch)
+      if (ch == "\\") "\\\\"
+      else if (ch == "\"") "\\\""
+      else if (ch == "<") "\\u003c"
+      else if (ch == ">") "\\u003e"
+      else if (ch == "&") "\\u0026"
+      else if (ch == "\b") "\\b"
+      else if (ch == "\f") "\\f"
+      else if (ch == "\n") "\\n"
+      else if (ch == "\r") "\\r"
+      else if (ch == "\t") "\\t"
+      else if (length(cp) == 1 && !is.na(cp) && cp >= 1 && cp < 32) {
+        sprintf("\\u%04x", cp)
+      } else {
+        ch
+      }
+    }, character(1)), collapse = "")
+  }, character(1), USE.NAMES = FALSE)
 }
 
+# Escape text interpolated into generated HTML (mirrors Julia _escape_html).
+.html_escape = function(x) {
+  x = gsub("&", "&amp;", x, fixed = TRUE)
+  x = gsub("<", "&lt;", x, fixed = TRUE)
+  x = gsub(">", "&gt;", x, fixed = TRUE)
+  x = gsub("\"", "&quot;", x, fixed = TRUE)
+  gsub("'", "&#39;", x, fixed = TRUE)
+}
+
+.json_number = function(x) {
+  if (!is.finite(x)) return("null")
+  format(round(x, 10), digits = 15, scientific = FALSE, trim = TRUE)
+}
+
+# Force a JSON array even for a length-one input.
+.to_json_array = function(x) {
+  if (inherits(x, c("Date", "POSIXt", "factor"))) x = as.character(x)
+  if (length(x) == 0) return("[]")
+  if (is.list(x) && is.null(names(x))) {
+    return(paste0("[", paste(vapply(x, .to_json, character(1)), collapse = ","), "]"))
+  }
+  paste0("[", paste(vapply(seq_along(x), function(i) .to_json(x[[i]]),
+                           character(1)), collapse = ","), "]")
+}
+
+# Scalars serialize as JSON scalars and vectors as arrays. R has no scalar
+# type, so a length-one atomic is treated as a scalar; wrap a value with I()
+# (or use .to_json_array) where an array is required.
 .to_json = function(x) {
   if (is.null(x)) return("null")
-  if (is.logical(x) && length(x) == 1) return(if (is.na(x)) "null" else if (x) "true" else "false")
+  if (inherits(x, c("Date", "POSIXt", "factor"))) x = as.character(x)
+  if (inherits(x, "AsIs")) return(.to_json_array(unclass(x)))
+  if (is.logical(x)) {
+    vals = ifelse(is.na(x), "null", ifelse(x, "true", "false"))
+    if (length(x) == 1) return(vals)
+    return(paste0("[", paste(vals, collapse = ","), "]"))
+  }
   if (is.numeric(x)) {
-    x = round(x, 10)
-    return(paste0("[", paste(ifelse(is.finite(x), format(x, scientific = FALSE, trim = TRUE), "null"), collapse = ","), "]"))
+    if (length(x) == 1) return(.json_number(x))
+    return(paste0("[", paste(vapply(x, .json_number, character(1)),
+                             collapse = ","), "]"))
   }
   if (is.character(x)) {
-    if (length(x) == 1) return(paste0("\"", .json_escape(x), "\""))
-    return(paste0("[", paste0("\"", .json_escape(x), "\"", collapse = ","), "]"))
+    if (length(x) == 1) {
+      return(if (is.na(x)) "null" else paste0("\"", .json_escape(x), "\""))
+    }
+    vals = ifelse(is.na(x), "null", paste0("\"", .json_escape(x), "\""))
+    return(paste0("[", paste(vals, collapse = ","), "]"))
   }
   if (is.list(x)) {
     if (!is.null(names(x))) {
@@ -75,6 +130,11 @@ save_html = function(m, filepath) {
 leaflet_document = function(title, map_id, setup_js, extra_css = "",
                             extra_html_body = "", dark_mode = TRUE,
                             width = "100%", height = "650px") {
+  if (is.null(title) || length(title) == 0) title = ""
+  title = as.character(title)[1]
+  if (grepl("[<>]", width) || grepl("[<>]", height)) {
+    stop("width and height must not contain angle brackets")
+  }
   bg = if (dark_mode) "#0f172a" else "#f8fafc"
   panel = if (dark_mode) "rgba(30,41,59,0.85)" else "rgba(255,255,255,0.9)"
   fg = if (dark_mode) "#f1f5f9" else "#0f172a"
@@ -84,7 +144,7 @@ leaflet_document = function(title, map_id, setup_js, extra_css = "",
     "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n",
     "<meta charset=\"UTF-8\">\n",
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n",
-    "<title>", title, " - TethysPlots</title>\n",
+    "<title>", .html_escape(title), " - TethysPlots</title>\n",
     "<link rel=\"stylesheet\" href=\"https://unpkg.com/leaflet@1.9.4/dist/leaflet.css\">\n",
     "<script src=\"https://unpkg.com/leaflet@1.9.4/dist/leaflet.js\"></script>\n",
     "<style>\n",
@@ -112,11 +172,14 @@ leaflet_document = function(title, map_id, setup_js, extra_css = "",
 # ------------------------------------------------------------------
 
 #' Extract a WKT or CRS declaration from an areal-unit container.
+#'
+#' The key order matches the Julia `extract_wkt`: `wkt`, `crs`, `proj`,
+#' `projection`, `coord_sys` (with `crs_string` accepted as an extra alias).
 #' @export
 extract_wkt = function(au) {
   if (is.null(au)) return(NULL)
   if (is.list(au)) {
-    for (nm in c("wkt", "crs", "proj", "crs_string")) {
+    for (nm in c("wkt", "crs", "proj", "projection", "coord_sys", "crs_string")) {
       if (!is.null(au[[nm]]) && length(au[[nm]]) == 1 && nzchar(as.character(au[[nm]]))) {
         return(as.character(au[[nm]]))
       }
@@ -127,10 +190,30 @@ extract_wkt = function(au) {
 }
 
 #' Whether a WKT or CRS string denotes WGS84 geographic coordinates.
+#'
+#' Mirrors the Julia resolution: projected WKT (`PROJCS`, `PROJCRS`,
+#' `PROJECTEDCRS`) is rejected before any nested `GEOGCS` datum name is
+#' examined, and geographic WKT is accepted only when it names WGS84 or
+#' EPSG:4326.
 #' @export
 is_wgs84_wkt = function(wkt) {
-  if (is.null(wkt) || !nzchar(wkt)) return(FALSE)
-  grepl("4326|WGS[ _]?84|GEOGCS|GEOGRAPHIC", wkt, ignore.case = TRUE)
+  if (is.null(wkt) || length(wkt) != 1 || !nzchar(trimws(as.character(wkt)))) {
+    return(FALSE)
+  }
+  s = toupper(trimws(as.character(wkt)))
+  if (grepl("EPSG\\s*::?\\s*4326\\b", s)) return(TRUE)
+  if (grepl("^\\s*4326\\s*$", s)) return(TRUE)
+  # A projected CRS nests its geographic base CRS, whose name may contain
+  # "WGS 84" or "GEOGCS"; reject the outer projected form first.
+  if (grepl("\\bPROJCS\\b|\\bPROJCRS\\b|\\bPROJECTEDCRS\\b", s)) return(FALSE)
+  if (grepl("\\bGEOGCS\\b|\\bGEOGCRS\\b|\\bGEOGRAPHICCRS\\b", s)) {
+    return(grepl("WGS[ _]?84|WGS[ _]?1984|D_WGS_1984|4326", s))
+  }
+  if (grepl("\\+PROJ\\s*=\\s*LONGLAT|\\+PROJ\\s*=\\s*LATLONG", s)) {
+    return(grepl("\\+DATUM\\s*=\\s*WGS84|\\+ELLPS\\s*=\\s*WGS84", s))
+  }
+  if (grepl("\\+PROJ\\s*=", s)) return(FALSE)
+  grepl("4326|WGS[ _]?84", s)
 }
 
 #' Coordinate transformer description.
@@ -146,6 +229,7 @@ CoordinateTransformer = function(crs, is_geo, zone = NULL, northern = TRUE,
 #'
 #' Coordinates are never classified by their numeric ranges: a CRS must be
 #' supplied, or geographic coordinates must be declared with `is_geo = TRUE`.
+#' A declaration that contradicts the CRS string raises an error.
 #' @export
 build_coordinate_transformer = function(points = NULL, crs = NULL, wkt = NULL,
                                         is_geo = NULL, lon_center = NULL,
@@ -157,13 +241,16 @@ build_coordinate_transformer = function(points = NULL, crs = NULL, wkt = NULL,
   if (is.null(spec)) {
     stop("A source CRS is required. Supply 'crs' or 'wkt'; coordinate ranges are not used to infer a coordinate system.")
   }
-  geo = if (is.null(is_geo)) is_wgs84_wkt(spec) else isTRUE(is_geo)
-  if (isTRUE(is_geo) && !geo) {
-    stop(sprintf("is_geo=TRUE conflicts with the declared projected CRS %s", spec))
+  resolved_geo = is_wgs84_wkt(spec)
+  if (!is.null(is_geo)) {
+    if (isTRUE(is_geo) && !resolved_geo) {
+      stop(sprintf("is_geo=TRUE conflicts with the declared projected CRS %s", spec))
+    }
+    if (isFALSE(is_geo) && resolved_geo) {
+      stop(sprintf("is_geo=FALSE conflicts with the declared geographic CRS %s", spec))
+    }
   }
-  if (isFALSE(is_geo) && geo) {
-    stop(sprintf("is_geo=FALSE conflicts with the declared geographic CRS %s", spec))
-  }
+  geo = if (is.null(is_geo)) resolved_geo else isTRUE(is_geo)
   zone = NULL
   northern = TRUE
   mm = regmatches(spec, regexpr("326[0-9]{2}", spec))
@@ -178,6 +265,7 @@ build_coordinate_transformer = function(points = NULL, crs = NULL, wkt = NULL,
       if (length(mm) == 1) zone = as.integer(gsub("[^0-9]", "", mm))
     }
   }
+  if (grepl("\\+south\\b", spec, ignore.case = TRUE)) northern = FALSE
   is_km = grepl("km|kilomet", spec, ignore.case = TRUE)
   CoordinateTransformer(spec, geo, zone = zone, northern = northern,
                          is_km = is_km)
@@ -218,6 +306,9 @@ transform_polygon = function(tf, poly) {
 }
 
 #' Convert UTM coordinates to longitude/latitude.
+#'
+#' Defaults match the Julia `utm_to_lonlat`: zone 20, kilometres, northern
+#' hemisphere.
 #' @param x Easting.
 #' @param y Northing.
 #' @param zone UTM zone (1--60).
@@ -225,8 +316,17 @@ transform_polygon = function(tf, poly) {
 #' @param northern Northern hemisphere flag.
 #' @return List with `lon` and `lat` in degrees.
 #' @export
-utm_to_lonlat = function(x, y, zone, is_km = FALSE, northern = TRUE) {
-  if (zone < 1 || zone > 60) stop("UTM zone must lie in 1:60")
+utm_to_lonlat = function(x, y, zone = 20, is_km = TRUE, northern = TRUE) {
+  if (length(zone) != 1 || !is.numeric(zone) || is.na(zone) ||
+      zone != trunc(zone) || zone < 1 || zone > 60) {
+    stop("UTM zone must be a single integer in 1:60")
+  }
+  if (length(is_km) != 1 || is.na(is_km)) {
+    stop("is_km must be a single logical value")
+  }
+  if (length(northern) != 1 || is.na(northern)) {
+    stop("northern must be a single logical value")
+  }
   if (is_km) { x = x * 1000; y = y * 1000 }
   con = .utm_constants()
   a = con$a; e2 = con$e2; ep2 = con$ep2; k0 = con$k0
@@ -254,9 +354,22 @@ utm_to_lonlat = function(x, y, zone, is_km = FALSE, northern = TRUE) {
 }
 
 #' Convert longitude/latitude to UTM coordinates.
+#'
+#' Defaults match the Julia `lonlat_to_utm`: zone 20, kilometres, northern
+#' hemisphere. `northern` selects the hemisphere of the UTM grid (the false
+#' northing is applied only when it is `FALSE`), not the sign of `lat`.
 #' @export
-lonlat_to_utm = function(lon, lat, zone, is_km = FALSE) {
-  if (zone < 1 || zone > 60) stop("UTM zone must lie in 1:60")
+lonlat_to_utm = function(lon, lat, zone = 20, is_km = TRUE, northern = TRUE) {
+  if (length(zone) != 1 || !is.numeric(zone) || is.na(zone) ||
+      zone != trunc(zone) || zone < 1 || zone > 60) {
+    stop("UTM zone must be a single integer in 1:60")
+  }
+  if (length(northern) != 1 || is.na(northern)) {
+    stop("northern must be a single logical value")
+  }
+  if (length(is_km) != 1 || is.na(is_km)) {
+    stop("is_km must be a single logical value")
+  }
   con = .utm_constants()
   a = con$a; e2 = con$e2; ep2 = con$ep2; k0 = con$k0
   lon0 = (zone - 1) * 6 - 180 + 3
@@ -273,7 +386,7 @@ lonlat_to_utm = function(lon, lat, zone, is_km = FALSE) {
                   (5 - 18 * T + T^2 + 72 * C - 58 * ep2) * A^5 / 120) + 500000
   y = k0 * (M + N * tan(latr) * (A^2 / 2 + (5 - T + 9 * C + 4 * C^2) * A^4 / 24 +
                                   (61 - 58 * T + T^2 + 600 * C - 330 * ep2) * A^6 / 720))
-  if (lat < 0) y = y + 10000000
+  if (!northern) y = y + 10000000
   if (is_km) { x = x / 1000; y = y / 1000 }
   list(x = x, y = y)
 }
@@ -286,12 +399,23 @@ lonlat_to_utm = function(lon, lat, zone, is_km = FALSE) {
                              tooltip_prefix = "Unit", extra = NULL) {
   lapply(seq_along(polygons), function(i) {
     m = .as_coord_matrix(polygons[[i]])
+    keep = is.finite(m[, 1]) & is.finite(m[, 2])
+    m = m[keep, , drop = FALSE]
     ring = lapply(seq_len(nrow(m)), function(k) c(m[k, 1], m[k, 2]))
+    # RFC 7946 linear rings must be closed (first position == last position).
+    if (length(ring) > 0 &&
+        !identical(ring[[1]], ring[[length(ring)]])) {
+      ring[[length(ring) + 1L]] = ring[[1]]
+    }
     props = list(id = i,
                  value = if (is.null(values)) NA_real_ else as.numeric(values[i]),
                  color = if (is.null(colors)) "#3b82f6" else colors[i],
-                 tooltip = if (is.null(values)) sprintf("%s %d", tooltip_prefix, i)
-                           else sprintf("%s %d: %.4g", tooltip_prefix, i, values[i]))
+                 tooltip = if (is.null(values)) {
+                   sprintf("%s %d", .html_escape(tooltip_prefix), i)
+                 } else {
+                   sprintf("%s %d: %.4g", .html_escape(tooltip_prefix), i,
+                           values[i])
+                 })
     if (!is.null(extra)) props = c(props, extra)
     list(type = "Feature", properties = props,
          geometry = list(type = "Polygon", coordinates = list(ring)))
@@ -309,6 +433,7 @@ lonlat_to_utm = function(lon, lat, zone, is_km = FALSE) {
 }
 
 .transform_polygons = function(tf, polygons) {
+  polygons = .as_polygon_list(polygons)
   lapply(polygons, function(p) transform_polygon(tf, p))
 }
 
@@ -332,20 +457,40 @@ leaflet_choropleth = function(polygons, values, title = "Spatial Choropleth Map"
                               tooltip_prefix = "Unit", au = NULL, wkt = NULL,
                               is_geo = NULL, width = "100%", height = "650px",
                               dark_mode = TRUE, ...) {
+  polygons = .as_polygon_list(polygons)
   n = length(polygons)
+  if (!is.numeric(values)) stop("values must be numeric")
   vals = as.numeric(values)
   if (length(vals) != n) {
     stop(sprintf("length(values) (%d) must match length(polygons) (%d)", length(vals), n))
   }
+  if (length(fill_opacity) != 1 || !is.numeric(fill_opacity) ||
+      !is.finite(fill_opacity)) {
+    stop("fill_opacity must be a single finite number")
+  }
+  if (length(border_width) != 1 || !is.numeric(border_width) ||
+      !is.finite(border_width)) {
+    stop("border_width must be a single finite number")
+  }
+  border_color_json = .to_json(border_color)
   tf = .tf_for(au, wkt, is_geo)
   tpoly = .transform_polygons(tf, polygons)
-  lims = .resolve_limits(vals, clims, vmin, vmax, center_zero)
-  cols = get_cscheme(if (center_zero) "RdBu" else cmap)
-  fills = .field_colours(vals, cols, lims)
+  cols = get_cscheme(if (center_zero && identical(cmap, "viridis")) "RdBu" else cmap)
+  if (all(!is.finite(vals))) {
+    lims = c(0, 1)
+    fills = rep("#64748b", n)
+  } else {
+    lims = .resolve_limits(vals, clims, vmin, vmax, center_zero)
+    fills = .field_colours(vals, cols, lims)
+  }
   features = .polygon_features(tpoly, vals, fills, tooltip_prefix)
   geojson = .to_json(.geojson_collection(features))
   m = .as_coord_matrix(do.call(rbind, tpoly))
+  if (nrow(m) == 0) stop("no polygon coordinates remained after CRS transformation")
   lon_c = mean(m[, 1], na.rm = TRUE); lat_c = mean(m[, 2], na.rm = TRUE)
+  if (!is.finite(lon_c) || !is.finite(lat_c)) {
+    stop("polygon centroid is not finite")
+  }
   legend_cols = .legend_swatches(lims, cols, colorbar_label)
   setup = paste0(
     "var map = L.map('map').setView([", lat_c, ",", lon_c, "], 8);\n",
@@ -354,12 +499,14 @@ leaflet_choropleth = function(polygons, values, title = "Spatial Choropleth Map"
     "var geojson = ", geojson, ";\n",
     "var layer = L.geoJSON(geojson, {\n",
     "  style: function(feature) { return {fillColor: feature.properties.color, ",
-    "fillOpacity: ", fill_opacity, ", color: '", border_color, "', weight: ", border_width, "}; },\n",
+    "fillOpacity: ", fill_opacity, ", color: ", border_color_json, ", weight: ",
+    border_width, "}; },\n",
     "  onEachFeature: function(feature, layer) { layer.bindPopup(feature.properties.tooltip); }\n",
     "}).addTo(map);\n",
     "map.fitBounds(layer.getBounds());\n"
   )
-  body = paste0("<div class=\"panel\"><strong>", title, "</strong></div>\n",
+  body = paste0("<div class=\"panel\"><strong>", .html_escape(title),
+                "</strong></div>\n",
                 "<div class=\"legend\">", legend_cols, "</div>\n")
   html = leaflet_document(title, "map", setup, extra_html_body = body,
                           dark_mode = dark_mode, width = width, height = height)
@@ -374,9 +521,11 @@ leaflet_choropleth = function(polygons, values, title = "Spatial Choropleth Map"
   breaks = seq(lims[1], lims[2], length.out = n)
   sw = vapply(seq_len(n), function(i) {
     sprintf("<div><span class=\"swatch\" style=\"background:%s\"></span>%s</div>",
-            cols[idx[i]], format(round(breaks[i], 4), trim = TRUE))
+            .html_escape(cols[idx[i]]),
+            format(round(breaks[i], 4), trim = TRUE))
   }, character(1))
-  paste0("<div><strong>", label, "</strong></div>", paste(rev(sw), collapse = ""))
+  paste0("<div><strong>", .html_escape(label), "</strong></div>",
+         paste(rev(sw), collapse = ""))
 }
 
 # ------------------------------------------------------------------
@@ -384,6 +533,10 @@ leaflet_choropleth = function(polygons, values, title = "Spatial Choropleth Map"
 # ------------------------------------------------------------------
 
 #' Interactive spatial graph over polygons.
+#'
+#' Draws the tessellation polygons, the adjacency edges, the centroid nodes,
+#' the boundary hull (`hull_coords`), and raw points (`pts`) when supplied.
+#' Polygon rings are closed in the emitted GeoJSON. Centroids are required.
 #' @export
 leaflet_spatial_graph = function(centroids, g = NULL, polygons = NULL,
                                  hull_coords = NULL, pts = NULL,
@@ -393,6 +546,8 @@ leaflet_spatial_graph = function(centroids, g = NULL, polygons = NULL,
                                  dark_mode = TRUE, ...) {
   tf = .tf_for(au, wkt, is_geo)
   cm = .transform_centroids(tf, centroids)
+  if (nrow(cm) == 0) stop("centroids are required")
+  if (any(!is.finite(cm))) stop("centroids contain non-finite coordinates")
   edge_info = extract_graph_edges_and_degrees(g, nrow(cm))
   poly_features = if (!is.null(polygons)) {
     tpoly = .transform_polygons(tf, polygons)
@@ -420,23 +575,63 @@ leaflet_spatial_graph = function(centroids, g = NULL, polygons = NULL,
     list(type = "Feature", properties = list(id = i),
          geometry = list(type = "Point", coordinates = c(cm[i, 1], cm[i, 2])))
   })
+  hull_json = "null"
+  if (!is.null(hull_coords)) {
+    hm = .as_coord_matrix(hull_coords)
+    hm = hm[is.finite(hm[, 1]) & is.finite(hm[, 2]), , drop = FALSE]
+    if (nrow(hm) > 2) {
+      tp = transform_polygon(tf, hm)
+      if (nrow(tp) > 2) {
+        ring = lapply(seq_len(nrow(tp)), function(k) c(tp[k, 1], tp[k, 2]))
+        if (!identical(ring[[1]], ring[[length(ring)]])) {
+          ring[[length(ring) + 1L]] = ring[[1]]
+        }
+        hull_json = .to_json(list(
+          type = "Feature", properties = list(kind = "hull"),
+          geometry = list(type = "Polygon", coordinates = list(ring))))
+      }
+    }
+  }
+  pts_features = list()
+  if (!is.null(pts)) {
+    pm = .as_coord_matrix(pts)
+    pm = pm[is.finite(pm[, 1]) & is.finite(pm[, 2]), , drop = FALSE]
+    if (nrow(pm) > 0) {
+      tpm = t(apply(pm, 1, function(pt) transform_point(tf, pt)))
+      tpm = tpm[is.finite(tpm[, 1]) & is.finite(tpm[, 2]), , drop = FALSE]
+      pts_features = lapply(seq_len(nrow(tpm)), function(i) {
+        list(type = "Feature", properties = list(pt_id = i),
+             geometry = list(type = "Point",
+                             coordinates = c(tpm[i, 1], tpm[i, 2])))
+      })
+    }
+  }
   poly_json = .to_json(.geojson_collection(poly_features))
   line_json = .to_json(.geojson_collection(line_features))
   node_json = .to_json(.geojson_collection(node_features))
+  pts_json = .to_json(.geojson_collection(pts_features))
   lon_c = mean(cm[, 1], na.rm = TRUE); lat_c = mean(cm[, 2], na.rm = TRUE)
   setup = paste0(
     "var map = L.map('map').setView([", lat_c, ",", lon_c, "], 8);\n",
     "L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', ",
     "{maxZoom: 18, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);\n",
     "var polys = ", poly_json, ";\n",
-    "L.geoJSON(polys, {style: {color: '#1e293b', weight: 0.6, fillOpacity: 0.10}}).addTo(map);\n",
+    "if (polys.features.length > 0) { L.geoJSON(polys, {style: {color: '#1e293b', ",
+    "weight: 0.6, fillOpacity: 0.10}}).addTo(map); }\n",
+    "var hull = ", hull_json, ";\n",
+    "if (hull) { L.geoJSON(hull, {style: {color: '#fbbf24', weight: 2.2, ",
+    "dashArray: '5,5', fillOpacity: 0}}).addTo(map); }\n",
     "var edges = ", line_json, ";\n",
     "L.geoJSON(edges, {style: {color: '#ef4444', weight: 1.4, opacity: 0.65}}).addTo(map);\n",
     "var nodes = ", node_json, ";\n",
     "L.geoJSON(nodes, {pointToLayer: function(f, latlng) { return L.circleMarker(latlng, ",
-    "{radius: 3, color: '#ffffff', weight: 0.6, fillColor: '#111827', fillOpacity: 1}); }}).addTo(map);\n"
+    "{radius: 3, color: '#ffffff', weight: 0.6, fillColor: '#111827', fillOpacity: 1}); }}).addTo(map);\n",
+    "var pts = ", pts_json, ";\n",
+    "if (pts.features.length > 0) { L.geoJSON(pts, {pointToLayer: function(f, latlng) { ",
+    "return L.circleMarker(latlng, {radius: 2, color: 'transparent', ",
+    "fillColor: '#94a3b8', fillOpacity: 0.4}); }}).addTo(map); }\n"
   )
-  body = paste0("<div class=\"panel\"><strong>", title, "</strong><br>",
+  body = paste0("<div class=\"panel\"><strong>", .html_escape(title), "</strong><br>",
                 "<span class=\"muted\">", nrow(cm), " units, ", nrow(e),
                 " edges</span></div>\n")
   html = leaflet_document(title, "map", setup, extra_html_body = body,
@@ -482,13 +677,7 @@ leaflet_residence_time_map = function(Gamma, au,
                                       colorbar_label = "Stationary pi", ...) {
   Gamma = as.matrix(Gamma)
   s = nrow(Gamma)
-  pi_vec = rep(1 / s, s)
-  for (iter in seq_len(250)) {
-    pi_next = as.numeric(pi_vec %*% Gamma)
-    total = sum(pi_next)
-    if (total > 1e-12) pi_next = pi_next / total
-    pi_vec = pi_next
-  }
+  pi_vec = .stationary_distribution(Gamma)
   polys = extract_polygons(au)
   if (length(polys) != s) stop("Gamma dimension must match the number of units")
   leaflet_choropleth(polys, pi_vec, title = title, cmap = cmap,
@@ -501,6 +690,10 @@ leaflet_residence_time_map = function(Gamma, au,
 # ------------------------------------------------------------------
 
 #' Interactive advective drift field.
+#'
+#' Arrow length scales with speed and `arrow_scale`; `dark_mode`, `width`,
+#' `height`, and the CRS keywords are forwarded to the base map. No arrows are
+#' drawn for a zero-speed field.
 #' @export
 leaflet_advection_arrows = function(au, hsi = NULL, velocity = 1, Gamma = NULL,
                                     relationship = "exponential", arrow_scale = 1,
@@ -511,17 +704,34 @@ leaflet_advection_arrows = function(au, hsi = NULL, velocity = 1, Gamma = NULL,
                                     wkt = NULL, is_geo = NULL,
                                     dark_mode = TRUE, width = "100%",
                                     height = "650px", ...) {
-  if (min_speed_quantile < 0 || min_speed_quantile > 1) {
+  if (length(min_speed_quantile) != 1 || !is.numeric(min_speed_quantile) ||
+      is.na(min_speed_quantile) ||
+      min_speed_quantile < 0 || min_speed_quantile > 1) {
     stop("min_speed_quantile must reside within [0, 1]")
+  }
+  if (length(arrow_scale) != 1 || !is.numeric(arrow_scale) ||
+      !is.finite(arrow_scale)) {
+    stop("arrow_scale must be a single finite numeric value")
+  }
+  if (!is.character(arrow_color) || length(arrow_color) != 1 ||
+      is.na(arrow_color)) {
+    stop("arrow_color must be a single colour string")
   }
   tf = .tf_for(au, wkt, is_geo)
   cents_raw = .as_coord_matrix(extract_centroids(au))
+  if (nrow(cents_raw) == 0) stop("au provides no centroids")
   cents = .transform_centroids(tf, cents_raw)
+  if (any(!is.finite(cents))) stop("centroids contain non-finite coordinates")
   s = nrow(cents)
   vx = numeric(s); vy = numeric(s)
   W = if (is.list(au)) au$W else NULL
   if (!is.null(hsi) && !is.null(W)) {
+    if (length(hsi) != s) {
+      stop(sprintf("length(hsi) (%d) must equal the number of units (%d)",
+                   length(hsi), s))
+    }
     W = as.matrix(W)
+    if (!all(dim(W) == c(s, s))) stop("W must be an S x S matrix")
     for (i in seq_len(s)) {
       for (j in seq_len(s)) {
         if (i == j || W[i, j] == 0) next
@@ -541,6 +751,7 @@ leaflet_advection_arrows = function(au, hsi = NULL, velocity = 1, Gamma = NULL,
     vx = vx * velocity; vy = vy * velocity
   } else if (!is.null(Gamma)) {
     Gamma = as.matrix(Gamma)
+    if (!all(dim(Gamma) == c(s, s))) stop("Gamma must be an S x S matrix")
     for (i in seq_len(s)) {
       for (j in seq_len(s)) {
         if (i == j) next
@@ -550,40 +761,69 @@ leaflet_advection_arrows = function(au, hsi = NULL, velocity = 1, Gamma = NULL,
     }
   }
   speeds = sqrt(vx^2 + vy^2)
-  keep = speeds >= stats::quantile(speeds, min(min_speed_quantile, 0.5))
+  finite = is.finite(speeds)
+  max_sp = if (any(finite)) max(speeds[finite]) else 0
+  cutoff = if (max_sp > 1e-12) {
+    stats::quantile(speeds[finite], min(min_speed_quantile, 0.5))
+  } else {
+    Inf
+  }
+  avg_spacing = if (s > 1) {
+    spacing = vapply(seq_len(min(s, 25)), function(i) {
+      min(sqrt((cents[-i, 1] - cents[i, 1])^2 +
+                 (cents[-i, 2] - cents[i, 2])^2))
+    }, numeric(1))
+    ms = mean(spacing, na.rm = TRUE)
+    if (is.finite(ms) && ms > 0) ms else 1
+  } else {
+    1
+  }
+  scale_fac = if (max_sp > 1e-12) {
+    (avg_spacing * 0.7 * arrow_scale) / max_sp
+  } else {
+    0
+  }
+  keep = finite & speeds >= cutoff & max_sp > 1e-12
   arrows = lapply(which(keep), function(i) {
-    list(lon = cents[i, 1], lat = cents[i, 2],
-         angle = atan2(vy[i], vx[i]) * 180 / pi, speed = speeds[i])
+    tip = cents[i, ] + c(vx[i], vy[i]) * scale_fac
+    list(from = c(cents[i, 1], cents[i, 2]),
+         to = c(tip[1], tip[2]),
+         angle = atan2(vy[i], vx[i]) * 180 / pi,
+         speed = speeds[i])
   })
   base_map = if (background == "hsi" && !is.null(hsi)) {
     leaflet_choropleth(extract_polygons(au), hsi, title = title, cmap = cmap,
-                       colorbar_label = "HSI", au = au)
+                       colorbar_label = "HSI", au = au, wkt = wkt,
+                       is_geo = is_geo, dark_mode = dark_mode,
+                       width = width, height = height)
   } else {
-    leaflet_choropleth(extract_polygons(au), rep(0, length(extract_polygons(au))),
-                       title = title, cmap = cmap, colorbar_label = "")
+    polys = extract_polygons(au)
+    leaflet_choropleth(polys, rep(0.5, length(polys)), title = title,
+                       cmap = cmap, colorbar_label = "", au = au, wkt = wkt,
+                       is_geo = is_geo, dark_mode = dark_mode,
+                       width = width, height = height)
   }
   arrows_json = .to_json(arrows)
-  center = colMeans(cents)
-  injection = paste0(
-    "<script>document.addEventListener('DOMContentLoaded', function() {",
-    "var mapEl = document.querySelector('.leaflet-container');",
-    "});</script>"
-  )
+  arrow_color_json = .to_json(arrow_color)
   arrow_js = paste0(
     "var arrows = ", arrows_json, ";\n",
     "arrows.forEach(function(a) {\n",
-    "  var html = '<div style=\"transform: rotate(' + (90 - a.angle) + 'deg); color: ",
-    arrow_color, "; font-size: 16px;\">&#10148;</div>';\n",
+    "  L.polyline([[a.from[1], a.from[0]], [a.to[1], a.to[0]]], {color: ",
+    arrow_color_json, ", weight: 2, opacity: 0.95}).addTo(map);\n",
+    "  var html = '<div style=\"transform: rotate(' + (90 - a.angle) + 'deg); color: ' + ",
+    arrow_color_json, " + '; font-size: 16px;\">&#10148;</div>';\n",
     "  var icon = L.divIcon({className: '', html: html, iconSize: [16, 16]});\n",
-    "  L.marker([a.lat, a.lon], {icon: icon}).addTo(map);\n",
+    "  L.marker([a.to[1], a.to[0]], {icon: icon}).bindPopup('Speed: ' + ",
+    "a.speed.toFixed(4)).addTo(map);\n",
     "});\n"
   )
-  map_id = "map"
-  # Inject arrows after the base map script by rebuilding the document.
   html = sub("</script>\n</body>", paste0(arrow_js, "</script>\n</body>"),
              base_map$html, fixed = TRUE)
+  if (identical(html, base_map$html)) {
+    stop("could not inject the advection layer into the Leaflet document")
+  }
   LeafletMap(html, title = title, width = width, height = height,
-             metadata = list(n_arrows = length(arrows), max_speed = max(speeds),
+             metadata = list(n_arrows = length(arrows), max_speed = max_sp,
                              is_geo = tf$is_geo, wkt = tf$crs))
 }
 
@@ -609,19 +849,31 @@ leaflet_spacetime_map = function(unique_t, st_slice_data, au,
   vmin = stats::quantile(all_vals, 0.02); vmax = stats::quantile(all_vals, 0.98)
   if (abs(vmax - vmin) < 1e-12) vmax = vmin + 1
   cols = get_cscheme(cmap)
+  n_poly = length(polys)
   slices = lapply(unique_t, function(tt) {
     vals = as.numeric(st_slice_data[[as.character(tt)]])
     if (is.null(vals)) vals = as.numeric(st_slice_data[[which(unique_t == tt)]])
+    if (length(vals) != n_poly) {
+      stop(sprintf("time slice %s has %d values but there are %d polygons",
+                   tt, length(vals), n_poly))
+    }
     .field_colours(vals, cols, c(vmin, vmax))
   })
   features = .polygon_features(tpoly, values = NULL, colors = slices[[1]],
                                tooltip_prefix = "Unit")
   geojson = .to_json(.geojson_collection(features))
-  slice_json = .to_json(slices)
-  times_json = .to_json(unique_t)
+  # Each slice and the time vector must remain a JSON array even when the
+  # map has a single unit or a single time step.
+  slice_json = .to_json(lapply(slices, I))
+  times_json = .to_json_array(unique_t)
   m = .as_coord_matrix(do.call(rbind, tpoly))
+  if (nrow(m) == 0) stop("no polygon coordinates remained after CRS transformation")
+  if (!any(is.finite(m[, 1])) || !any(is.finite(m[, 2]))) {
+    stop("polygon coordinates contain no finite values")
+  }
   setup = paste0(
-    "var map = L.map('map').setView([", mean(m[, 2]), ",", mean(m[, 1]), "], 8);\n",
+    "var map = L.map('map').setView([", mean(m[, 2], na.rm = TRUE), ",",
+    mean(m[, 1], na.rm = TRUE), "], 8);\n",
     "L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', ",
     "{maxZoom: 18, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);\n",
     "var geojson = ", geojson, ";\n",
@@ -650,8 +902,9 @@ leaflet_spacetime_map = function(unique_t, st_slice_data, au,
     "});\n"
   )
   body = paste0(
-    "<div class=\"panel\"><strong>", title, "</strong><br><span id=\"time-label\">t = ",
-    unique_t[1], "</span></div>\n",
+    "<div class=\"panel\"><strong>", .html_escape(title),
+    "</strong><br><span id=\"time-label\">t = ",
+    .html_escape(as.character(unique_t[1])), "</span></div>\n",
     "<div class=\"legend\" style=\"left:14px; right:auto; bottom:24px;\">",
     .legend_swatches(c(vmin, vmax), cols, colorbar_label), "</div>\n",
     "<div style=\"position:absolute; z-index:1000; left:14px; right:14px; bottom:8px; ",
@@ -684,15 +937,31 @@ leaflet_current_density_map = function(mesh, current_density,
   polys = extract_polygons(mesh)
   if (is.null(polys)) stop("mesh must provide polygons")
   s = length(polys)
+  if (!is.numeric(current_density)) stop("current_density must be numeric")
   dens = as.numeric(current_density)
   if (length(dens) != s) {
     stop(sprintf("current_density length %d must match mesh units %d", length(dens), s))
   }
-  pinch = if (!is.null(pinch_mask) && length(pinch_mask) == s) as.logical(pinch_mask) else rep(FALSE, s)
-  score = if (!is.null(pinch_score) && length(pinch_score) == s) as.numeric(pinch_score) else rep(NA_real_, s)
-  cents = if (!is.null(centroids) && length(centroids) == s) .as_coord_matrix(centroids)
-           else .as_coord_matrix(extract_centroids(mesh))
-  lims = range(dens, finite = TRUE)
+  pinch = if (is.null(pinch_mask)) {
+    rep(FALSE, s)
+  } else {
+    if (length(pinch_mask) != s) {
+      stop(sprintf("pinch_mask length %d must match mesh units %d",
+                   length(pinch_mask), s))
+    }
+    as.logical(pinch_mask)
+  }
+  score = if (is.null(pinch_score)) {
+    rep(NA_real_, s)
+  } else {
+    if (length(pinch_score) != s) {
+      stop(sprintf("pinch_score length %d must match mesh units %d",
+                   length(pinch_score), s))
+    }
+    as.numeric(pinch_score)
+  }
+  lims = .finite_range(dens, "current density values")
+  max_dens = max(dens, na.rm = TRUE)
   cols = get_cscheme(colormap)
   fills = .field_colours(dens, cols, lims)
   features = lapply(seq_len(s), function(i) {
@@ -706,9 +975,13 @@ leaflet_current_density_map = function(mesh, current_density,
     pr
   })
   geojson = .to_json(.geojson_collection(features))
-  m = .as_coord_matrix(do.call(rbind, polys))
+  m = .as_coord_matrix(do.call(rbind, lapply(polys, .as_coord_matrix)))
+  if (nrow(m) == 0 || !any(is.finite(m[, 1])) || !any(is.finite(m[, 2]))) {
+    stop("mesh polygons contain no finite coordinates")
+  }
   setup = paste0(
-    "var map = L.map('map').setView([", mean(m[, 2]), ",", mean(m[, 1]), "], 8);\n",
+    "var map = L.map('map').setView([", mean(m[, 2], na.rm = TRUE), ",",
+    mean(m[, 1], na.rm = TRUE), "], 8);\n",
     "L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', ",
     "{maxZoom: 18, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);\n",
     "var geojson = ", geojson, ";\n",
@@ -725,9 +998,10 @@ leaflet_current_density_map = function(mesh, current_density,
     "});\n"
   )
   stats = sprintf("Units: %d &nbsp; Pinch points: %d &nbsp; Max J: %.4g",
-                  s, sum(pinch), max(dens))
+                  s, sum(pinch), max_dens)
   body = paste0(
-    "<div class=\"panel\"><strong>", title, "</strong><br><span class=\"muted\">",
+    "<div class=\"panel\"><strong>", .html_escape(title),
+    "</strong><br><span class=\"muted\">",
     stats, "</span><br><label><input id=\"pinch-toggle\" type=\"checkbox\"> ",
     "pinch points only</label></div>\n",
     "<div class=\"legend\">", .legend_swatches(lims, cols, legend_title), "</div>\n"
@@ -736,7 +1010,7 @@ leaflet_current_density_map = function(mesh, current_density,
                           dark_mode = dark_mode, width = width, height = height)
   out = LeafletMap(html, title = title, width = width, height = height,
                    metadata = list(n_units = s, n_pinch = sum(pinch),
-                                   max_density = max(dens)))
+                                   max_density = max_dens))
   if (!is.null(output_html)) save_html(out, output_html)
   out
 }
@@ -758,17 +1032,24 @@ leaflet_hydrodynamic_dashboard = function(hydro_data, au,
   for (nm in c("N2", "salinity", "temperature", "kappa_v", "nu_v")) {
     if (!is.null(hydro_data[[nm]])) {
       mat = as.matrix(hydro_data[[nm]])
-      if (nrow(mat) == s && ncol(mat) >= depth_level) {
-        fields[[nm]] = mat[, depth_level]
+      if (nrow(mat) != s) {
+        stop(sprintf("'%s' must have one row per unit", nm))
       }
+      if (ncol(mat) < depth_level) {
+        stop(sprintf("depth_level %d exceeds '%s' columns", depth_level, nm))
+      }
+      fields[[nm]] = mat[, depth_level]
     }
   }
   if (length(fields) == 0) stop("hydro_data has no recognized unit-by-depth fields")
   m = .as_coord_matrix(do.call(rbind, lapply(polys, function(p) .as_coord_matrix(p))))
+  if (nrow(m) == 0 || !any(is.finite(m[, 1])) || !any(is.finite(m[, 2]))) {
+    stop("au polygons contain no finite coordinates")
+  }
   layers_js = character(0)
   for (nm in names(fields)) {
     vals = fields[[nm]]
-    lims = range(vals, finite = TRUE)
+    lims = .finite_range(vals, sprintf("'%s' values", nm))
     cols = get_cscheme(cmap)
     fills = .field_colours(vals, cols, lims)
     geojson = .to_json(.geojson_collection(.polygon_features(polys, vals, fills,
@@ -780,7 +1061,8 @@ leaflet_hydrodynamic_dashboard = function(hydro_data, au,
     ))
   }
   setup = paste0(
-    "var map = L.map('map').setView([", mean(m[, 2]), ",", mean(m[, 1]), "], 8);\n",
+    "var map = L.map('map').setView([", mean(m[, 2], na.rm = TRUE), ",",
+    mean(m[, 1], na.rm = TRUE), "], 8);\n",
     "L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', ",
     "{maxZoom: 18, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);\n",
     paste(layers_js, collapse = ""),
@@ -788,7 +1070,8 @@ leaflet_hydrodynamic_dashboard = function(hydro_data, au,
     "L.control.layers(null, overlays).addTo(map);\n",
     "map.fitBounds(layer_", names(fields)[1], ".getBounds());\n"
   )
-  body = paste0("<div class=\"panel\"><strong>", title, "</strong><br><span class=\"muted\">",
+  body = paste0("<div class=\"panel\"><strong>", .html_escape(title),
+                "</strong><br><span class=\"muted\">",
                 "depth level ", depth_level, " &middot; layers: ",
                 paste(names(fields), collapse = ", "), "</span></div>\n")
   html = leaflet_document(title, "map", setup, extra_html_body = body,
@@ -803,41 +1086,107 @@ leaflet_hydrodynamic_dashboard = function(hydro_data, au,
 
 #' Interactive particle tracks.
 #'
-#' @param tracks A list of trajectories; each is an n x 2 matrix of
-#'   longitude/latitude (or projected coordinates with `wkt`).
-#' @param times Optional list of time labels, one per track.
+#' @param tracks A matrix or data frame (one track), or a list of
+#'   trajectories. Each trajectory may be any representation accepted by
+#'   `.as_coord_matrix` (matrix, data frame, or list of `(x, y)` pairs) in
+#'   longitude/latitude, or projected coordinates with `wkt`/`au`.
+#' @param times Optional list of time labels, one element per track; each
+#'   element is collapsed to its first and last value and shown in the popup.
+#' @param au Optional areal-unit container used to resolve the CRS and, when
+#'   `centroids` is given, unit-index tracks.
+#' @param centroids Optional centroids; when supplied, a matrix `tracks`
+#'   argument is interpreted as unit indices rather than coordinates.
+#'   When neither `wkt`/`au` nor `is_geo` is supplied, coordinates are declared
+#'   geographic (WGS84); a contradictory declaration raises an error.
 #' @export
 leaflet_particle_tracks = function(tracks, times = NULL,
                                    title = "Particle Tracks",
-                                   color = "#38bdf8", wkt = NULL,
-                                   is_geo = TRUE, dark_mode = TRUE,
-                                   width = "100%", height = "650px", ...) {
-  tf = build_coordinate_transformer(crs = wkt, is_geo = is_geo)
+                                   color = "#38bdf8", wkt = NULL, is_geo = NULL,
+                                   au = NULL, centroids = NULL,
+                                   dark_mode = TRUE, width = "100%",
+                                   height = "650px", ...) {
+  if (is.matrix(tracks) || is.data.frame(tracks)) {
+    if (!is.null(centroids)) {
+      cm = .as_coord_matrix(centroids)
+      if (nrow(cm) == 0) stop("centroids are empty")
+      tracks = lapply(seq_len(nrow(tracks)), function(i) {
+        idx = tracks[i, ]
+        if (any(!is.finite(idx)) || any(idx != round(idx)) ||
+            any(idx < 1 | idx > nrow(cm))) {
+          stop(sprintf("unit-index tracks must contain integers in 1:%d",
+                       nrow(cm)))
+        }
+        cm[as.integer(idx), , drop = FALSE]
+      })
+    } else {
+      tracks = list(tracks)
+    }
+  }
+  if (!is.list(tracks) || length(tracks) == 0) {
+    stop("tracks must be a matrix/data frame (one track) or a non-empty ",
+         "list of tracks")
+  }
+  if (!is.null(times) && (!is.list(times) || length(times) != length(tracks))) {
+    stop("times must be a list with one element per track")
+  }
+  tf = .tf_for(au, wkt, is_geo)
   features = list()
+  all_lon = numeric(0)
+  all_lat = numeric(0)
   for (k in seq_along(tracks)) {
     m = .as_coord_matrix(tracks[[k]])
+    if (nrow(m) > 0) {
+      m = m[is.finite(m[, 1]) & is.finite(m[, 2]), , drop = FALSE]
+    }
+    if (nrow(m) < 2) {
+      warning(sprintf("track %d has fewer than two finite points; skipped", k))
+      next
+    }
     tm = t(apply(m, 1, function(pt) transform_point(tf, pt)))
+    tm = tm[is.finite(tm[, 1]) & is.finite(tm[, 2]), , drop = FALSE]
+    if (nrow(tm) < 2) {
+      warning(sprintf("track %d has fewer than two transformable points; skipped", k))
+      next
+    }
+    all_lon = c(all_lon, tm[, 1])
+    all_lat = c(all_lat, tm[, 2])
+    tlabel = ""
+    if (!is.null(times)) {
+      tt = as.character(times[[k]])
+      tt = tt[!is.na(tt)]
+      tlabel = if (length(tt) == 0) "" else if (length(tt) == 1) tt
+                else paste(tt[1], tt[length(tt)], sep = " to ")
+    }
     features[[length(features) + 1L]] = list(
-      type = "Feature", properties = list(track = k, color = color),
+      type = "Feature",
+      properties = list(track = k, color = color,
+                        label = sprintf("Track %d", k),
+                        time_label = .html_escape(tlabel)),
       geometry = list(type = "LineString",
-                      coordinates = lapply(seq_len(nrow(tm)), function(i) c(tm[i, 1], tm[i, 2])))
+                      coordinates = lapply(seq_len(nrow(tm)),
+                                           function(i) c(tm[i, 1], tm[i, 2])))
     )
   }
+  if (length(features) == 0) stop("no track has at least two finite points")
   geojson = .to_json(.geojson_collection(features))
-  all_pts = .as_coord_matrix(do.call(rbind, lapply(tracks, .as_coord_matrix)))
-  pts_ll = t(apply(all_pts, 1, function(pt) transform_point(tf, pt)))
   setup = paste0(
-    "var map = L.map('map').setView([", mean(pts_ll[, 2]), ",", mean(pts_ll[, 1]), "], 8);\n",
+    "var map = L.map('map').setView([", mean(all_lat), ",", mean(all_lon),
+    "], 8);\n",
     "L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', ",
     "{maxZoom: 18, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);\n",
     "var tracks = ", geojson, ";\n",
-    "var layer = L.geoJSON(tracks, {style: function(f) { return {color: f.properties.color, weight: 1.6, opacity: 0.75}; }}).addTo(map);\n",
+    "var layer = L.geoJSON(tracks, {style: function(f) { return {color: ",
+    "f.properties.color, weight: 1.6, opacity: 0.75}; }, ",
+    "onEachFeature: function(f, l) { var p = f.properties; l.bindPopup('<strong>' + ",
+    "p.label + '</strong>' + (p.time_label ? '<br>' + p.time_label : '')); }}).addTo(map);\n",
     "map.fitBounds(layer.getBounds());\n"
   )
-  body = paste0("<div class=\"panel\"><strong>", title, "</strong><br><span class=\"muted\">",
-                length(tracks), " tracks</span></div>\n")
+  body = paste0("<div class=\"panel\"><strong>", .html_escape(title),
+                "</strong><br><span class=\"muted\">",
+                length(features), " tracks</span></div>\n")
   html = leaflet_document(title, "map", setup, extra_html_body = body,
                           dark_mode = dark_mode, width = width, height = height)
   LeafletMap(html, title = title, width = width, height = height,
-             metadata = list(n_tracks = length(tracks)))
+             metadata = list(n_tracks = length(features), is_geo = tf$is_geo,
+                             wkt = tf$crs))
 }

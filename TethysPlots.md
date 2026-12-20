@@ -95,7 +95,8 @@ limitations of the design (Section 8).
 ## Position in the Tethys ecosystem
 
 TethysPlots [@Choi2026TethysPlots] depends on Tethys for core geometry, coordinate
-reference systems, tessellation, and spatial interpolation [@Choi2026Tethys].
+reference systems, tessellation, and spatial interpolation [@Choi2026Tethys], and on
+TethysClimateData for bathymetry and coastline products.
 Downstream packages in the ecosystem use TethysPlots to render fitted fields and diagnostics: TethysBayes for
 Bayesian spatio-temporal models and posterior predictive checks, TethysDrift for
 Lagrangian particle tracking, and TethysBio for individual-based ecological dynamics.
@@ -106,15 +107,19 @@ without duplicating geometry code in the visualization layer.
 
 ## Package structure
 
-The package is a single Julia module with two source files:
+The package is a single Julia module with three source files and an optional extension:
 
 ```
 TethysPlots/
 ├── Project.toml
 ├── src/
-│   ├── TethysPlots.jl    # module definition and exports
-│   ├── plotting.jl      # static Plots.jl backend
-│   └── leaflet.jl       # interactive Leaflet.js backend
+│   ├── TethysPlots.jl      # module definition and exports
+│   ├── plotting.jl        # static Plots.jl backend
+│   ├── leaflet.jl         # interactive Leaflet.js backend
+│   └── makie.jl           # Makie entry points (implemented by the extension)
+├── ext/
+│   └── TethysPlotsMakieExt.jl
+├── R/                     # source-only R port of the two backends
 ├── test/
 │   └── runtests.jl
 ├── media/
@@ -125,8 +130,13 @@ TethysPlots/
 └── Makefile
 ```
 
-The module definition loads the numerical and spatial dependencies, includes the two
-backend files, and declares the public API. Static exports include `choropleth`,
+The module definition loads the numerical and spatial dependencies, includes the three
+backend files, and declares the public API. `Makie` is a weak dependency: when it is
+loaded, `ext/TethysPlotsMakieExt.jl` supplies `makie_bathymetry` and `makie_coastline`,
+so those layers can be rendered through either Plots.jl or Makie without changing the
+rest of the interface. The `R/` directory ports the static and interactive primitives to
+R as sourced files (there is no R package metadata); it is a subset of the Julia API,
+documented by its own `R/README.md`. Static exports include `choropleth`,
 `spatial_graph_plot`, `plot_partition`, `plot_hexagonal_field`, `plot_spatial_surface`,
 `plot_advection_arrows`, `plot_hsi_choropleth`, `plot_diffusion_map`,
 `plot_residence_time_map`, `plot_hydrodynamic_stratification`,
@@ -506,7 +516,6 @@ embeds:
 - a dark or light theme expressed as CSS custom properties;
 - typography and layout for a header, map panel, legend, and controls;
 - the Leaflet CSS and JavaScript includes, loaded from a public CDN;
-- Chart.js for interactive metric panels, also CDN-loaded;
 - a GeoJSON `FeatureCollection` of the transformed polygons serialized via an RFC 8259
   JSON writer (converting non-finite values to `null` and escaping HTML-unsafe
   sequences inside `<script>` blocks), with per-feature properties for values,
@@ -518,7 +527,7 @@ embeds:
 - event handlers for hover, click, layer toggles, and the legend.
 
 The HTML is a single file in the sense that all project-specific data, styles, and
-logic are embedded. It is not offline: Leaflet, Chart.js, and web fonts are requested
+logic are embedded. It is not offline: Leaflet and web fonts are requested
 from public content delivery networks at view time. This trade-off keeps the document
 small and avoids vendoring third-party libraries, at the cost of requiring network
 access for full interactivity. A saved map remains readable as a static document
@@ -691,8 +700,9 @@ The expensive operations are the Matérn reconstruction, which involves an $N \t
 kernel factorization and $O(N G^2)$ grid evaluation, and the Leaflet document
 assembly, which serializes GeoJSON strings for every unit. The reconstruction is
 bounded by the exact/approximate switch at $N = 2000$. The power iteration for
-residence distributions is fixed at 250 dense matrix-vector products of cost $O(S^2)$,
-which is negligible for the mesh sizes typical of Tethys applications. Palette
+residence distributions runs to an $L^\infty$ tolerance of $10^{-10}$ with at most
+2,000 iterations, each a dense matrix-vector product of cost $O(S^2)$, which is
+negligible for the mesh sizes typical of Tethys applications. Palette
 resolution and hex conversion are precomputed per call and reused across features.
 The sparse adjacency matrix is traversed by row ranges rather than by dense iteration,
 so advection computation scales with the number of edges rather than $S^2$ when a
@@ -701,20 +711,25 @@ suitability field is used.
 ## Testing
 
 The test suite in `test/runtests.jl` constructs a two-unit synthetic domain with two
-square polygons, their centroids, a two-node graph, a sparse weight matrix, and a hull.
-It then verifies that:
+square polygons, their centroids, a two-node graph, a sparse weight matrix, and a hull,
+then exercises the exported surface across roughly fifteen testsets. Among other
+contracts it verifies that UTM conversions round-trip for zone 20; that each tested
+static function returns a `Plots.Plot` and each tested interactive function a
+`LeafletMap` carrying a complete HTML document; that the embedded GeoJSON parses under a
+strict RFC 8259 parser; that `NaN` and infinities serialize as `null` and hostile strings
+cannot break out of a `<script>` block; that the static and interactive colour encoders
+agree for built-in and custom palettes; that the geographic aspect ratio is
+$1/\cos\bar{\phi}$; that section masking, duplicate-station aggregation, and depth-sign
+normalization behave as documented; that time-series intervals are validated and
+non-finite entries become gaps; that log-scale, categorical, and uncertainty choropleths
+reject invalid input; that the graph, hydrographic dashboard, and particle-track layers
+render; and that the bathymetry, coastline, habitat-suitability, and partial-effect
+primitives accept both arrays and `TethysDataset`s. The Makie extension is not exercised
+by the suite, since Makie is a weak dependency outside the test environment.
 
-- UTM-to-lon/lat and the inverse round trip within tolerance for zone 20;
-- each tested static map function returns a `Plots.Plot`;
-- each tested interactive map function returns a `LeafletMap` whose `html` field
-  contains an HTML document;
-- `create_theme` propagates font sizes;
-- `save_plot` writes a PNG and `save_html` writes an HTML file, both cleaned up
-  afterwards.
-
-The suite is deliberately small and fast. It checks the type contract of the public
-API rather than the pixel content of figures, which keeps it suitable for continuous
-integration and for regression testing of dispatch and serialization.
+The suite is a type and contract test rather than a pixel test, which keeps its runtime
+short and makes it suitable for continuous integration and for regression testing of
+dispatch and serialization; the figures in this paper remain the visual check.
 
 # Reproducibility
 
@@ -727,6 +742,7 @@ targets:
   `--bibliography=references.bib`, and `--pdf-engine=pdflatex`;
 - `make html`, `make docx`, and `make epub` produce alternative formats through
   pandoc;
+- `make r-check` runs the R port's smoke test (`R/test_port.R`) when R is installed;
 - `make clean` removes LaTeX intermediates;
 - `make view` opens the generated PDF.
 

@@ -6,6 +6,15 @@
 # or data frames. Every function accepts these forms and returns plain numeric
 # vectors or matrices.
 
+# Normalize a polygon argument to a list of polygons.
+.as_polygon_list = function(polygons) {
+  if (is.null(polygons)) return(list())
+  if (is.list(polygons) && !is.data.frame(polygons) && !is.matrix(polygons)) {
+    return(polygons)
+  }
+  list(polygons)
+}
+
 # Convert one coordinate-like object to an n x 2 numeric matrix.
 .as_coord_matrix = function(x) {
   if (is.null(x)) {
@@ -13,11 +22,27 @@
   }
   if (is.data.frame(x)) {
     if (ncol(x) < 2) stop("coordinate data frame must have at least two columns")
-    return(as.matrix(x[, 1:2, drop = FALSE]))
+    m = as.matrix(x[, 1:2, drop = FALSE])
+    if (!is.numeric(m)) {
+      m_num = matrix(suppressWarnings(as.numeric(m)), ncol = 2)
+      if (anyNA(m_num) && any(!is.na(m))) {
+        stop("coordinate data frame columns must be coercible to numeric")
+      }
+      m = m_num
+    }
+    return(m)
   }
   if (is.matrix(x)) {
     if (ncol(x) < 2) stop("coordinate matrix must have at least two columns")
-    return(matrix(as.numeric(x[, 1:2, drop = FALSE]), ncol = 2))
+    m = x[, 1:2, drop = FALSE]
+    if (!is.numeric(m)) {
+      m_num = matrix(suppressWarnings(as.numeric(m)), ncol = 2)
+      if (anyNA(m_num) && any(!is.na(m))) {
+        stop("coordinate matrix must be coercible to numeric")
+      }
+      m = m_num
+    }
+    return(matrix(as.numeric(m), ncol = 2))
   }
   if (is.list(x)) {
     if (length(x) == 0) return(matrix(numeric(0), 0, 2))
@@ -38,10 +63,14 @@
 }
 
 #' Split a polygon ring into x and y vectors.
+#'
+#' Missing (`NA`/`NaN`) vertices are dropped, as in the Julia `poly_xy`.
 #' @export
 poly_xy = function(poly) {
   m = .as_coord_matrix(poly)
-  list(x = m[, 1], y = m[, 2])
+  if (nrow(m) == 0) return(list(x = numeric(0), y = numeric(0)))
+  keep = !is.na(m[, 1]) & !is.na(m[, 2])
+  list(x = m[keep, 1], y = m[keep, 2])
 }
 
 #' Split centroids into x and y vectors.
@@ -52,27 +81,44 @@ centroids_xy = function(centroids) {
 }
 
 #' Extract the polygon list from an areal-unit container.
+#'
+#' The lookup order matches the Julia `extract_polygons`: `polygons_lonlat`,
+#' then `polygons`, then `polygons_km`. An unnamed list is treated as a plain
+#' collection of polygons. A named container without a recognised field, or
+#' any other unsupported object, raises an error instead of being returned
+#' unchanged.
 #' @export
 extract_polygons = function(au) {
   if (is.null(au)) return(NULL)
   if (is.list(au) && !is.data.frame(au) && !is.matrix(au)) {
-    for (nm in c("polygons", "polygons_lonlat", "polygons_km", "poly")) {
-      if (!is.null(au[[nm]])) return(au[[nm]])
+    for (nm in c("polygons_lonlat", "polygons", "polygons_km", "poly")) {
+      if (!is.null(au[[nm]])) return(.as_polygon_list(au[[nm]]))
     }
+    if (is.null(names(au)) || !all(nzchar(names(au)))) return(au)
+    stop("could not extract polygons: container has none of the fields ",
+         "polygons_lonlat, polygons, polygons_km")
   }
-  au
+  stop("could not extract polygons: expected a list of polygons or an ",
+       "areal-unit container")
 }
 
 #' Extract the centroid list from an areal-unit container.
+#'
+#' The lookup order matches the Julia `extract_centroids`:
+#' `centroids_lonlat`, then `centroids`, then `centroids_km`.
 #' @export
 extract_centroids = function(au) {
   if (is.null(au)) return(NULL)
   if (is.list(au) && !is.data.frame(au) && !is.matrix(au)) {
-    for (nm in c("centroids", "centroids_lonlat", "centroids_km")) {
+    for (nm in c("centroids_lonlat", "centroids", "centroids_km")) {
       if (!is.null(au[[nm]])) return(au[[nm]])
     }
+    if (is.null(names(au)) || !all(nzchar(names(au)))) return(au)
+    stop("could not extract centroids: container has none of the fields ",
+         "centroids_lonlat, centroids, centroids_km")
   }
-  au
+  stop("could not extract centroids: expected a list of centroids or an ",
+       "areal-unit container")
 }
 
 #' Unit grid spanning a padded bounding box.
@@ -82,6 +128,15 @@ build_spatial_domain_grid = function(coords, grid_res = 150, ext_factor = 0.05,
   m = .as_coord_matrix(coords)
   if (ncol(m) < 2) stop("coordinates must have at least two columns")
   if (nrow(m) < 1) stop("coordinates must contain at least one point")
+  if (any(!is.finite(m[, 1])) || any(!is.finite(m[, 2]))) {
+    stop("coordinates must be finite")
+  }
+  if (!is.null(domain_bbox)) {
+    if (!is.numeric(domain_bbox) || length(domain_bbox) != 4 ||
+        any(!is.finite(domain_bbox))) {
+      stop("domain_bbox must be a finite numeric vector of length 4")
+    }
+  }
   x_range = if (is.null(domain_bbox)) range(m[, 1]) else domain_bbox[1:2]
   y_range = if (is.null(domain_bbox)) range(m[, 2]) else domain_bbox[3:4]
   dx = max(diff(x_range), 1e-6)
@@ -168,10 +223,13 @@ reconstruct_spatial_surface = function(coords, values, grid_res = 150,
   list(grid_x = grid$grid_x, grid_y = grid$grid_y, surface = surface)
 }
 
-#' Extract undirected edges and degrees from a graph representation.
+#' Extract edges and degrees from a graph representation.
 #'
 #' Accepts a square adjacency matrix (dense or sparse-like), a two-column edge
-#' matrix, or an object with an `edges` field.
+#' matrix, or an object with an `edges` field. Matrix handling mirrors the
+#' Julia `extract_graph_edges_and_degrees`: degrees are in-degrees (counted by
+#' column), and an edge `(j, i)` is emitted for every nonzero `g[i, j]` with
+#' `i > j` or for every nonzero when `g` is not square/symmetric.
 #' @export
 extract_graph_edges_and_degrees = function(g, n = NULL) {
   if (is.null(g)) {
@@ -180,21 +238,34 @@ extract_graph_edges_and_degrees = function(g, n = NULL) {
   }
   if (is.list(g) && !is.null(g$edges)) {
     e = as.matrix(g$edges)
+    if (ncol(e) < 2) stop("g$edges must have at least two columns")
+    if (any(!is.finite(e))) stop("g$edges must contain finite indices")
     nn = if (is.null(n)) max(e) else as.integer(n)
     deg = tabulate(as.vector(e), nbins = nn)
     return(list(edges = e[, 1:2, drop = FALSE], degrees = deg))
   }
-  if (is.matrix(g) && nrow(g) == ncol(g)) {
-    nn = nrow(g)
-    ij = which(g != 0 & upper.tri(g), arr.ind = TRUE)
-    e = if (nrow(ij) == 0) matrix(integer(0), 0, 2) else ij[, 2:1, drop = FALSE]
-    return(list(edges = e, degrees = as.integer(rowSums(g != 0))))
-  }
-  if (is.matrix(g) && ncol(g) >= 2) {
-    e = g[, 1:2, drop = FALSE]
-    nn = if (is.null(n)) max(e) else as.integer(n)
-    deg = tabulate(as.vector(e), nbins = nn)
-    return(list(edges = e, degrees = deg))
+  if (is.matrix(g)) {
+    if (anyNA(g)) stop("adjacency matrix contains NA entries")
+    nr = nrow(g); nc = ncol(g)
+    if (nc >= 2 && nr != nc) {
+      e = g[, 1:2, drop = FALSE]
+      nn = if (is.null(n)) max(e) else as.integer(n)
+      deg = tabulate(as.vector(e), nbins = nn)
+      return(list(edges = e, degrees = deg))
+    }
+    nn = if (is.null(n)) nc else as.integer(n)
+    sym = nr == nc && isSymmetric(g)
+    deg = integer(nn)
+    edges = matrix(integer(0), 0, 2)
+    for (j in seq_len(min(nn, nc))) {
+      for (i in seq_len(min(nn, nr))) {
+        if (g[i, j] != 0) {
+          deg[j] = deg[j] + 1L
+          if (i > j || !sym) edges = rbind(edges, c(j, i))
+        }
+      }
+    }
+    return(list(edges = unname(edges), degrees = deg))
   }
   stop("graph must be an adjacency matrix, an edge matrix, or a list with an edges field")
 }
@@ -212,4 +283,56 @@ extract_graph_edges_and_degrees = function(g, n = NULL) {
     j = i
   }
   inside
+}
+
+# Finite range, raising instead of returning Inf/-Inf for empty input.
+.finite_range = function(x, what = "values") {
+  r = suppressWarnings(range(x, finite = TRUE))
+  if (!all(is.finite(r))) {
+    stop(sprintf("no finite %s available", what))
+  }
+  r
+}
+
+# Finite range widened for display when it has zero width.
+.display_range = function(x, what = "values") {
+  r = .finite_range(x, what)
+  if (diff(r) <= 0) {
+    pad = max(1e-6, abs(r[1]) * 0.01)
+    r = r + c(-pad, pad)
+  }
+  r
+}
+
+# Stationary distribution pi of a Markov kernel (pi Gamma = pi), by power
+# iteration with an L_inf convergence test. Mirrors the Julia
+# `_stationary_distribution`: 2000 iterations at tolerance 1e-10, with a
+# warning when the iteration does not converge.
+.stationary_distribution = function(Gamma, max_iter = 2000L, tol = 1e-10) {
+  Gamma = as.matrix(Gamma)
+  if (!is.numeric(Gamma)) stop("Gamma must be a numeric matrix")
+  if (anyNA(Gamma) || any(!is.finite(Gamma))) {
+    stop("Gamma contains non-finite entries")
+  }
+  S = nrow(Gamma)
+  if (S != ncol(Gamma) || S == 0) {
+    stop(sprintf("Gamma must be non-empty and square, got (%d, %d)",
+                 nrow(Gamma), ncol(Gamma)))
+  }
+  pi_vec = rep(1 / S, S)
+  residual = Inf
+  for (iter in seq_len(max_iter)) {
+    pi_next = as.numeric(pi_vec %*% Gamma)
+    total = sum(pi_next)
+    if (total > 1e-12) pi_next = pi_next / total
+    residual = max(abs(pi_next - pi_vec))
+    pi_vec = pi_next
+    if (residual <= tol) {
+      return(pi_vec)
+    }
+  }
+  warning(sprintf(
+    "stationary distribution did not converge in %d iterations (residual %.3g)",
+    max_iter, residual))
+  pi_vec
 }

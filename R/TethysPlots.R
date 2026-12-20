@@ -2,22 +2,28 @@
 # Loader for the R port of TethysPlots.jl: static publication graphics and
 # interactive Leaflet GIS dashboards.
 #
-# Source this file from an R session:
+# This is a source-only port: there is no DESCRIPTION or NAMESPACE. Source
+# this file from the TethysPlots project root (or from the R directory):
 #     source("R/TethysPlots.R")
+#
+# The loader defines nothing in the calling environment; the port functions
+# are sourced into the global environment.
 
-.tethysplots_source_dir = local({
+local({
   ofile = tryCatch(sys.frame(1)$ofile, error = function(e) NULL)
-  if (is.null(ofile)) getwd() else dirname(normalizePath(ofile))
+  source_dir = if (!is.null(ofile)) {
+    dirname(normalizePath(ofile))
+  } else {
+    candidates = unique(c(getwd(), file.path(getwd(), "R")))
+    found = candidates[file.exists(file.path(candidates, "TethysPlots.R"))]
+    if (length(found) == 0) {
+      stop("cannot locate the R port sources: source R/TethysPlots.R from ",
+           "the TethysPlots root or from the R directory")
+    }
+    found[1]
+  }
+  files = c("geometry.R", "colors.R", "static.R", "leaflet.R")
+  for (f in files) {
+    source(file.path(source_dir, f), local = FALSE)
+  }
 })
-
-.tethysplots_files = c(
-  "geometry.R",
-  "colors.R",
-  "static.R",
-  "leaflet.R"
-)
-
-for (.tethysplots_file in .tethysplots_files) {
-  source(file.path(.tethysplots_source_dir, .tethysplots_file), local = FALSE)
-}
-rm(.tethysplots_file)

@@ -8,6 +8,7 @@ module TethysPlotsMakieExt
 
 using Makie
 using Tethys
+using TethysClimateData
 using TethysPlots
 
 """
@@ -37,7 +38,7 @@ function TethysPlots.makie_bathymetry(
     size(elevation) == (length(lon), length(lat)) || error(
         "Elevation grid $(size(elevation)) must have shape (lon, lat) = " *
         "($(length(lon)), $(length(lat))).")
-    z = Float64.(elevation)
+    z = TethysPlots._float_array_nan(elevation)
     finite = filter(isfinite, z)
     isempty(finite) && error("Bathymetry grid has no finite values to plot.")
     limits = isnothing(clims) ? (minimum(finite), maximum(finite)) : clims
@@ -53,10 +54,12 @@ function TethysPlots.makie_bathymetry(
     hm = Makie.heatmap!(ax, lon, lat, z; colormap = cmap, colorrange = limits)
 
     if hillshade
-        shade = TethysPlots.bathymetry_hillshade(z)
+        shade = TethysPlots.bathymetry_hillshade(z; lon = lon, lat = lat)
+        # Mirror the Plots `:grays` overlay: lit cells are bright, shaded cells
+        # are dark, both blended onto the bathymetry at constant opacity.
         Makie.heatmap!(
             ax, lon, lat, shade;
-            colormap = [(0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.45)],
+            colormap = [(0.0, 0.0, 0.0, 0.35), (1.0, 1.0, 1.0, 0.35)],
             colorrange = (0.0, 1.0),
         )
     end
@@ -87,7 +90,7 @@ function TethysPlots.makie_bathymetry(
     varname::AbstractString = "elevation",
     kwargs...
 )
-    arrays = Tethys.bathymetry_arrays(ds; varname = varname)
+    arrays = TethysClimateData.bathymetry_arrays(ds; varname = varname)
     return TethysPlots.makie_bathymetry(arrays.lon, arrays.lat, arrays.elevation;
                                        kwargs...)
 end
