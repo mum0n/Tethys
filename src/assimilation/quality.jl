@@ -98,9 +98,10 @@ function enforce_depth_limits(
         value = field[i, j]
         isfinite(value) || continue
         if value > 0.0
+            # Land is a separate correction; it has no water depth to test.
             field[i, j] = 0.0
             n_land += 1
-            value = 0.0
+            continue
         end
         depth = -value
         violated = if depth < min_depth
@@ -203,6 +204,11 @@ The report records every count (`n_despiked`, `n_land_clamped`,
 `n_too_shallow`, `n_too_deep`, `n_masked`, `n_filled`) and the coverage
 fraction before and after, so a caller can decide whether the product is fit
 to store.
+
+Note that gap filling runs after the depth envelope: when `fill_missing` is
+true, cells masked as depth violations are also refilled from their neighbours.
+The counts keep the two operations distinguishable, but `on_violation = :mask`
+combined with `fill_missing = true` does not leave a hole.
 """
 function qa_bathymetry(
     elev::AbstractMatrix;
@@ -224,7 +230,9 @@ function qa_bathymetry(
     field = limits.elevation
 
     n_filled = 0
-    if fill_missing && any(isfinite, field)
+    if fill_missing
+        # fill_missing_elevation errors on a field with no finite value; do not
+        # bypass that error with an `any(isfinite)` guard.
         filled = fill_missing_elevation(field)
         field = filled.elevation
         n_filled = filled.n_filled

@@ -73,7 +73,8 @@ function _best_covering_entry(
         source !== nothing && !_entry_from_source(entry, source) && continue
         if resolution_deg !== nothing
             res = _entry_resolution(entry)
-            res <= resolution_deg * 1.5 || continue
+            # No hidden slack: a product coarser than the request is skipped.
+            res <= Float64(resolution_deg) * (1.0 + 1e-9) || continue
         end
         push!(candidates, entry)
     end
@@ -189,8 +190,15 @@ function _acquire_standardized!(
         verbose = verbose,
         _acquisition_kwargs(source, kwargs)...,
     )
-    return standardize_product!(
+    product = standardize_product!(
         repo, source; region = region, force = force, verbose = verbose)
+    # A stored product is keyed by source, not by region. Reusing one that covers
+    # a different window would answer this request with the wrong data.
+    region_contains_region(product.meta.region, region) || throw(ArgumentError(
+        "Stored product $(product.meta.key) covers $(product.meta.region), not the " *
+        "requested $(region). Remove it with remove_product! or use a repository " *
+        "keyed for this region."))
+    return product
 end
 
 """
@@ -335,8 +343,18 @@ it unchanged when the window already contains the whole product.
 function _slice_to_region(ds::TethysDataset, region::BathyRegion)
     product_region = region_from_dataset(ds)
     region_contains_region(region, product_region) && return ds
-    return slice_dataset(ds; lon = (region[1], region[2]),
-                         lat = (region[3], region[4]))
+    sliced = slice_dataset(ds; lon = (region[1], region[2]),
+                           lat = (region[3], region[4]))
+    # `slice_dataset` snaps out-of-range bounds inward and only errors on an empty
+    # range, so a partial overlap would otherwise return a silently smaller window.
+    sliced_region = region_from_dataset(sliced)
+    tol = 1e-9
+    covers = sliced_region[1] <= region[1] + tol && sliced_region[2] >= region[2] - tol &&
+             sliced_region[3] <= region[3] + tol && sliced_region[4] >= region[4] - tol
+    covers || throw(ArgumentError(
+        "The bathymetry product spans $(product_region), which does not cover the " *
+        "requested $(region); acquire or assimilate a product for this region."))
+    return sliced
 end
 
 # ==============================================================================
@@ -375,8 +393,17 @@ function resolve_coastline(
 
     if !force
         entries = list_products(repo; kind = :coastline)
+        filter!(e -> e.active, entries)
         if region_n !== nothing
-            filter!(e -> region_intersects(e.spatial_bounds, region_n), entries)
+            # Containment, not intersection: a product that only overlaps the
+            # request would return an incomplete coastline after ring filtering,
+            # with no indication that part of the region has no shoreline.
+            filter!(e -> region_contains_region(e.spatial_bounds, region_n), entries)
+        end
+        if !isempty(sources)
+            # A stored product from a source the caller did not ask for is not an
+            # answer to this request.
+            filter!(e -> any(s -> _entry_from_source(e, s), sources), entries)
         end
         if !isempty(entries)
             sort!(entries; by = e -> (-tier_rank(e.tier), -e.priority))
@@ -389,6 +416,9 @@ function resolve_coastline(
     end
 
     if region_n === nothing
+        # The explicit fallback is honoured here too, not only in the catch below.
+        fallback === :bundled && return SCOTIAN_SHELF_COASTLINE
+        fallback isa AbstractVector && return fallback
         throw(ArgumentError(
             "No stored coastline covers this request; pass region = (...) so one " *
             "can be acquired and stored."))

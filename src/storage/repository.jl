@@ -31,7 +31,9 @@ struct BathyRepository
 end
 
 function BathyRepository(; root::AbstractString = bathy_store_root(), create::Bool = true)
-    root_path = normpath(String(root))
+    # Absolute, so catalog locations written from this root do not later resolve
+    # against a different base (the shared lakehouse) when they are read back.
+    root_path = abspath(normpath(String(root)))
     create && mkpath(root_path)
     catalog_file = joinpath(root_path, "catalog.toml")
     catalog = TethysDataCatalog(
@@ -108,14 +110,16 @@ The product metadata fields that `DatasetEntry` does not model directly,
 stored in `DatasetEntry.attributes`.
 """
 function _entry_payload(meta::BathyProductMeta)
-    return Dict{String, Any}(
-        "resolution_deg" => meta.resolution_deg,
-        "vertical_datum" => meta.vertical_datum,
-        "source" => string(meta.source),
-        "kind" => string(meta.kind),
-        "checksum_algorithm" => "sha256",
-        "product_created" => string(meta.created),
-    )
+    # Free-form product attributes come first so the fixed schema fields below
+    # cannot be shadowed by a driver's custom key.
+    payload = Dict{String, Any}(String(k) => v for (k, v) in meta.attrs)
+    payload["resolution_deg"] = meta.resolution_deg
+    payload["vertical_datum"] = meta.vertical_datum
+    payload["source"] = string(meta.source)
+    payload["kind"] = string(meta.kind)
+    payload["checksum_algorithm"] = "sha256"
+    payload["product_created"] = string(meta.created)
+    return payload
 end
 
 """
@@ -206,7 +210,9 @@ function _meta_from_entry(entry::DatasetEntry)
         derived_from = entry.derived_from,
         provider = entry.source,
         license = entry.license,
-        created = entry.registered,
+        created = let c = get(attrs, "product_created", nothing)
+            c === nothing ? entry.registered : DateTime(String(c))
+        end,
         attrs = copy(attrs),
     )
 end
@@ -221,11 +227,18 @@ end
 Fill a degenerate region from the payload's own coordinates.
 """
 function _ensure_product_region(meta::BathyProductMeta, data)
-    all(iszero, meta.region) || return meta
+    r = meta.region
+    if r[1] == r[2] || r[3] == r[4]
+        all(iszero, r) || throw(ArgumentError(
+            "Product $(meta.key) has a degenerate region $(r); supply a " *
+            "positive-area window or leave it fully zero to derive it."))
+    else
+        return meta
+    end
     region = if data isa TethysDataset
         if is_coastline_dataset(data)
             coastline_region(data)
-        elseif haskey(data.dims, :lon) || haskey(data.dims, :lat)
+        elseif haskey(data.dims, :lon) && haskey(data.dims, :lat)
             region_from_dataset(data)
         else
             # Non-geographic products (for example an HSI series over areal
@@ -290,9 +303,16 @@ function store_product!(
         "as a TethysDataset with a :points axis."))
     meta = _ensure_product_region(product.meta, product.data)
     meta = _replace_meta(meta; tier = resolve_tier(meta.tier))
-    path = isempty(meta.location) ?
-        product_path(repo, meta.key; tier = meta.tier, kind = meta.kind) :
-        meta.location
+    # The artefact path follows THIS repository's tier and kind. A product loaded
+    # from another repository carries that repository's location, and writing
+    # through it would store into (or delete from) the wrong store.
+    path = product_path(repo, meta.key; tier = meta.tier, kind = meta.kind)
+    if !isempty(meta.location) && abspath(meta.location) != abspath(path)
+        throw(ArgumentError(
+            "Product $(meta.key) carries location $(meta.location), which is not the " *
+            "repository path $(path). A product from another repository must be stored " *
+            "under this one."))
+    end
     mkpath(dirname(path))
 
     if ispath(path)
@@ -341,7 +361,8 @@ true and the entry records a digest), the artefact's SHA-256 is recomputed and
 compared before the payload is trusted; a mismatch raises rather than returning
 a silently corrupted product.
 """
-function load_product(repo::BathyRepository, key::Symbol; verify::Bool = true)
+function load_product(repo::BathyRepository, key::Symbol;
+                      verify::Bool = bathy_storage_option("verify_checksum", true))
     entry = product_entry(repo, key)
     location = dataset_location(entry)
     isempty(location) && throw(ArgumentError(
@@ -350,7 +371,12 @@ function load_product(repo::BathyRepository, key::Symbol; verify::Bool = true)
         "Catalog entry $(key) points to $(location), which does not exist. " *
         "The store may have been moved; update the catalog or re-ingest the source."))
 
-    if verify && !isempty(entry.checksum)
+    if verify
+        # A missing digest cannot be verified, and trusting it silently is the
+        # failure this option exists to prevent. The caller must opt out explicitly.
+        isempty(entry.checksum) && throw(ArgumentError(
+            "Product $(key) at $(location) has no recorded checksum; pass " *
+            "verify = false to trust it explicitly."))
         recorded = entry.checksum
         actual = compute_lakehouse_checksum(location)
         actual == recorded || throw(ArgumentError(
@@ -374,7 +400,8 @@ function remove_product!(repo::BathyRepository, key::Symbol; delete_files::Bool 
     uuid = get(repo.catalog.key_index, key, nothing)
     uuid === nothing && return false
     entry = get_dataset(repo.catalog, uuid)
-    location = entry.location
+    # Same resolution load_product uses; the raw field may be relative.
+    location = dataset_location(entry)
     removed = unregister_dataset!(repo.catalog, uuid)
     if removed && delete_files && !isempty(location) && ispath(location)
         rm(location; force = true, recursive = true)
@@ -406,7 +433,9 @@ function list_products(
         repo.catalog;
         key = key,
         tier = tier === nothing ? nothing : resolve_tier(tier),
-        spatial_bounds = region,
+        # find_datasets assumes ordered bounds; a caller's reversed window would
+        # otherwise match the wrong entries.
+        spatial_bounds = region === nothing ? nothing : normalize_region(region),
     )
     kind === nothing || filter!(e -> get(e.attributes, "kind", "") == string(kind), entries)
     source === nothing || filter!(e -> get(e.attributes, "source", "") == string(source), entries)
@@ -432,11 +461,11 @@ function repository_table(repo::BathyRepository)
             lat_min = entry.spatial_bounds[3],
             lat_max = entry.spatial_bounds[4],
             format = string(entry.format),
-            bytes = _path_bytes(entry.location),
+            bytes = _path_bytes(dataset_location(entry)),
             checksum = entry.checksum,
             priority = entry.priority,
             active = entry.active,
-            location = entry.location,
+            location = dataset_location(entry),
         ))
     end
     return DataFrame(rows)
@@ -456,7 +485,7 @@ function repository_summary(repo::BathyRepository)
         kind = String(get(entry.attributes, "kind", "unknown"))
         by_kind[kind] = get(by_kind, kind, 0) + 1
     end
-    total_bytes = sum(_path_bytes(e.location) for e in entries; init = 0)
+    total_bytes = sum(_path_bytes(dataset_location(e)) for e in entries; init = 0)
     return (
         root = repo.root,
         n_products = length(entries),

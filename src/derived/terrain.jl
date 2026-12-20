@@ -77,8 +77,10 @@ Grid spacing in metres for a geographic `(lon, lat)` grid:
 function grid_metric_spacing(lon::AbstractVector, lat::AbstractVector)
     length(lon) >= 2 && length(lat) >= 2 || throw(ArgumentError(
         "Terrain derivatives need at least two coordinates on each axis."))
-    dlon = median(filter(>(0.0), diff(Float64.(collect(lon)))))
-    dlat = median(filter(>(0.0), diff(Float64.(collect(lat)))))
+    # `abs`, so a descending axis (common in NetCDF latitude) is measured rather
+    # than silently discarded by a positive-gap filter.
+    dlon = median(abs.(diff(Float64.(collect(lon)))))
+    dlat = median(abs.(diff(Float64.(collect(lat)))))
     dx = [111_320.0 * cosd(φ) * dlon for φ in lat]
     dy = 110_570.0 * dlat
     return (dx, dy)
@@ -123,17 +125,20 @@ function elevation_laplacian(field::AbstractMatrix, dx::AbstractVector, dy::Real
     n_x, n_y = size(field)
     out = zeros(Float64, n_x, n_y)
     for j in 1:n_y, i in 1:n_x
+        # One-sided second differences at the edges. The earlier forms put the
+        # central -2 coefficient on the boundary sample and the outer sample in
+        # the interior slot, which is not a second difference at all.
         d2x = if i == 1
-            (field[min(3, n_x), j] - 2field[1, j] + field[2, j]) / dx[j]^2
+            (field[1, j] - 2field[2, j] + field[min(3, n_x), j]) / dx[j]^2
         elseif i == n_x
-            (field[n_x - 1, j] - 2field[n_x, j] + field[max(1, n_x - 2), j]) / dx[j]^2
+            (field[max(1, n_x - 2), j] - 2field[n_x - 1, j] + field[n_x, j]) / dx[j]^2
         else
             (field[i + 1, j] - 2field[i, j] + field[i - 1, j]) / dx[j]^2
         end
         d2y = if j == 1
-            (field[i, min(3, n_y)] - 2field[i, 1] + field[i, 2]) / dy^2
+            (field[i, 1] - 2field[i, 2] + field[i, min(3, n_y)]) / dy^2
         elseif j == n_y
-            (field[i, n_y - 1] - 2field[i, n_y] + field[i, max(1, n_y - 2)]) / dy^2
+            (field[i, max(1, n_y - 2)] - 2field[i, n_y - 1] + field[i, n_y]) / dy^2
         else
             (field[i, j + 1] - 2field[i, j] + field[i, j - 1]) / dy^2
         end
@@ -311,8 +316,12 @@ function terrain_derivatives(ds::TethysDataset; variables = TERRAIN_VARIABLES,
     elevation, lon, lat = dataset_elevation(ds)
     fields = terrain_derivatives(elevation, lon, lat; variables = variables,
                                  window = window, range_options = range_options)
+    # Record the requested order, not `keys(fields)`: a Dict's iteration order is
+    # arbitrary, so the attribute would not describe what was asked for.
     return _terrain_dataset(fields, lon, lat;
-                            attrs = Dict{String, Any}("source" => ds.source))
+                            attrs = Dict{String, Any}(
+                                "source" => ds.source,
+                                "terrain_variables" => join(string.(variables), ",")))
 end
 
 """
@@ -331,7 +340,12 @@ function add_terrain!(ds::TethysDataset; variables = TERRAIN_VARIABLES,
     for (name, variable) in derived.variables
         ds.variables[name] = variable
     end
-    ds.attrs["terrain_variables"] = join(string.(variables), ",")
+    # Accumulate: a later call that adds one field must not erase the record of
+    # the fields added earlier.
+    existing = isempty(get(ds.attrs, "terrain_variables", "")) ? String[] :
+               split(String(ds.attrs["terrain_variables"]), ',')
+    ds.attrs["terrain_variables"] =
+        join(unique(vcat(existing, string.(variables))), ",")
     ds.attrs["terrain_window"] = window
     return ds
 end
@@ -485,8 +499,8 @@ end
 Per-row zonal and scalar meridional cell spacing in kilometres.
 """
 function _kilometres_per_degree(lon, lat)
-    d_lon = median(filter(>(0.0), diff(Float64.(collect(lon)))))
-    d_lat = median(filter(>(0.0), diff(Float64.(collect(lat)))))
+    d_lon = median(abs.(diff(Float64.(collect(lon)))))
+    d_lat = median(abs.(diff(Float64.(collect(lat)))))
     km_lon = [KM_PER_DEGREE_LONGITUDE_EQUATOR * cosd(φ) * d_lon for φ in lat]
     km_lat = KM_PER_DEGREE_LATITUDE * d_lat
     return (km_lon, km_lat)
@@ -601,6 +615,12 @@ Distance at which an empirical semivariogram first reaches `threshold`, by
 linear interpolation between bins.
 """
 function _crossing(hs, gs, threshold)
+    isempty(hs) && return nothing
+    # γ(0) = 0, so a first bin already above the threshold brackets the crossing
+    # in [0, hs[1]]; the earlier loop, starting at k = 2, reported no asymptote.
+    if gs[1] >= threshold
+        return gs[1] > 0.0 ? (threshold / gs[1]) * hs[1] : hs[1]
+    end
     for k in 2:length(hs)
         if gs[k - 1] < threshold <= gs[k]
             w = (threshold - gs[k - 1]) / (gs[k] - gs[k - 1])
@@ -673,7 +693,9 @@ summed-area tables: constant cost per cell per lag. The total cost is
 \$R\$, so it is meant for requested subsets rather than a whole basin. For
 ranges of a hundred kilometres or more the exact lag set becomes impractical;
 use `method = :tile_fft` with a `tile_size` of at least `2R + 1` cells, which
-replaces the per-lag passes with two transforms per tile.
+replaces the per-lag passes with two transforms per tile. In that mode only
+`maximum(radii)` sets the window; the incremental radii and `tolerance` used by
+the exact estimator are not consulted.
 """
 function local_spatial_range(
     depth::AbstractMatrix,
@@ -691,6 +713,8 @@ function local_spatial_range(
     size(depth) == (length(lon), length(lat)) || throw(ArgumentError(
         "Depth grid $(size(depth)) does not match axes " *
         "($(length(lon)), $(length(lat)))."))
+    all(r -> isinteger(r), radii) || throw(ArgumentError(
+        "radii must be integers in cells; got $(radii)."))
     window_radii = sort!(unique(Int.(collect(radii))))
     isempty(window_radii) && throw(ArgumentError("radii must not be empty."))
     all(>(0), window_radii) || throw(ArgumentError("radii must be positive."))
@@ -818,8 +842,8 @@ function _local_range_tile_fft(
     side >= max_radius + 2 || throw(ArgumentError(
         "tile_size $(side) must be at least max(radii) + 2 = $(max_radius + 2)."))
 
-    d_lon = median(filter(>(0.0), diff(Float64.(collect(lon)))))
-    d_lat = median(filter(>(0.0), diff(Float64.(collect(lat)))))
+    d_lon = median(abs.(diff(Float64.(collect(lon)))))
+    d_lat = median(abs.(diff(Float64.(collect(lat)))))
     t95 = Dict(ν => _matern_t95(ν) for ν in nu_candidates)
 
     x_ranges = _tile_ranges(n_x, side)
@@ -835,14 +859,20 @@ function _local_range_tile_fft(
         tile = Float64.(depth[xr, yr])
         valid = isfinite.(tile)
         count(valid) >= min_pairs || continue
-        σ2 = var(tile[valid])
+        μ = mean(tile[valid])
+        # Population variance, matching `_window_variance` in the exact path and
+        # the zero-lag covariance of the CENTRED field below.
+        σ2 = mean(abs2, tile[valid] .- μ)
         (isfinite(σ2) && σ2 > 0) || continue
 
         values = zeros(Float64, padded, padded)
         weights = zeros(Float64, padded, padded)
         for j in axes(tile, 2), i in axes(tile, 1)
             if valid[i, j]
-                values[i, j] = tile[i, j]
+                # Centring is required: without it C(0) is the mean square, so a
+                # field with |mean| >> sd (abyssal depth) gives a noise-dominated,
+                # possibly negative semivariogram.
+                values[i, j] = tile[i, j] - μ
                 weights[i, j] = 1.0
             end
         end

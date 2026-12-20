@@ -86,6 +86,9 @@ Boolean option from `default_storage.toml [storage]`, such as
 `bathy_storage_option("verify_checksum", true)`.
 """
 function bathy_storage_option(name::AbstractString, default::Bool)::Bool
+    # Match `bathy_store_root`: an absent configuration file falls back to the
+    # documented default rather than making every option read an error.
+    isfile(bathy_storage_config_path()) || return default
     config = bathy_storage_config()
     return haskey(config, name) ? Bool(config[name]) : default
 end

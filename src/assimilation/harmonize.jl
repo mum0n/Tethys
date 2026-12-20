@@ -80,9 +80,14 @@ vertical reference.
 
 Returns `(elevation, lon, lat, datum, offset, n_valid, coverage)`: the
 `(lon, lat)`-ordered field, its axes, the declared datum and applied offset,
-the number of finite cells, and their fraction of the grid. A source with no
-overlap with the target grid yields `coverage == 0`, which the pipeline treats
-as an error rather than a silent empty layer.
+the number of finite cells inside the source's own extent, and their fraction
+of the grid. A source with no overlap with the target grid yields
+`coverage == 0`, which the pipeline treats as an error rather than a silent
+empty layer.
+
+Coverage is measured inside the source extent because regridding extrapolates
+flat beyond it: without that restriction a source that touches none of the
+target grid would still report full coverage from its edge values.
 """
 function harmonize_elevation(
     ds::TethysDataset,
@@ -90,7 +95,9 @@ function harmonize_elevation(
     datum::AbstractString = "unknown",
     varname::AbstractString = "elevation",
 )
-    elevation, _, _ = dataset_elevation(ds; varname = varname)
+    _, src_lon, src_lat = dataset_elevation(ds; varname = varname)
+    src_lon_lo, src_lon_hi = extrema(Float64.(src_lon))
+    src_lat_lo, src_lat_hi = extrema(Float64.(src_lat))
     lon, lat = target_axes(config)
     offset = datum_offset(config, datum)
 
@@ -103,7 +110,9 @@ function harmonize_elevation(
         "$(regrid_lat)) for target ($(lon), $(lat))."))
 
     aligned = aligned .+ offset
-    finite = isfinite.(aligned)
+    inside_source = [(src_lon_lo <= x <= src_lon_hi && src_lat_lo <= y <= src_lat_hi)
+                     for x in lon, y in lat]
+    finite = isfinite.(aligned) .& inside_source
     n_valid = count(finite)
     coverage = n_valid / length(aligned)
     return (
@@ -146,6 +155,7 @@ function standardize_product!(
     varname::AbstractString = "elevation",
     region::Union{Nothing, BathyRegion} = nothing,
     path::Union{Nothing, AbstractString} = nothing,
+    resolution::AbstractString = "10m",
     verbose::Bool = true,
 )
     src = bathy_source(source)
@@ -163,7 +173,7 @@ function standardize_product!(
             "ingest_source!(repo, $(repr(src.key)); region = <region>) or pass " *
             "a region to standardize_product!."))
         ingest_source!(repo, src.key; region = region, force = force,
-                       path = path, verbose = verbose)
+                       path = path, resolution = resolution, verbose = verbose)
     end
 
     if src.kind === :coastline

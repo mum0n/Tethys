@@ -157,6 +157,22 @@ end
         end
         @test all(abs.(fields[:curvature][2:end-1, 2:end-1]) .< 1e-12)
 
+        # Second differences must be exact at the boundaries too: for
+        # f = λ² + φ² the Laplacian is 2/dx² + 2/dy² at every cell, edges
+        # included. (A constant field cannot detect a wrong edge stencil.)
+        q_lon = collect(0.0:0.1:0.4)
+        q_lat = collect(0.0:0.1:0.4)
+        quad = [λ^2 + φ^2 for λ in q_lon, φ in q_lat]
+        quad_fields = terrain_derivatives(quad, q_lon, q_lat;
+                                          variables = (:curvature,))
+        dxq, dyq = grid_metric_spacing(q_lon, q_lat)
+        h = 0.1  # coordinate spacing of the quadratic grid
+        for j in eachindex(q_lat), i in eachindex(q_lon)
+            # dx is metres per h degrees, so metres per degree is dx / h.
+            @test isapprox(quad_fields[:curvature][i, j],
+                           2.0 / (dxq[j] / h)^2 + 2.0 / (dyq / h)^2; rtol = 1e-9)
+        end
+
         flat = terrain_derivatives(fill(-100.0, 5, 5),
                                    collect(1.0:5.0), collect(1.0:5.0))
         @test all(flat[:roughness] .== 0.0)
@@ -239,6 +255,8 @@ end
         tiled_wave = local_spatial_range(wave, rlon, rlat;
                                         radii = (2, 4, 8, 12), n_bins = 10,
                                         method = :tile_fft, tile_size = 21)
+        # The predicate alone is satisfied by an all-NaN result.
+        @test any(isfinite, tiled_wave.range_km)
         @test all(v -> !isfinite(v) || (1.0 < v < 40.0), tiled_wave.range_km)
 
         rng = MersenneTwister(3)
@@ -571,8 +589,10 @@ end
             tier = :derived, variables = ["name", "code", "geometry"],
         )
         store_product!(repo, BathyProduct(cmeta, coastline_dataset([ring])))
+        # The request must be contained by the stored product: an intersecting
+        # product does not cover the whole region and is re-acquired instead.
         rings = resolve_coastline(
-            region = (-0.5, 1.5, -0.5, 1.5), repo = repo, verbose = false)
+            region = (0.2, 0.8, 0.2, 0.8), repo = repo, verbose = false)
         @test length(rings) == 1
 
         empty_repo = BathyRepository(root = mktempdir())
@@ -597,7 +617,10 @@ end
 
         report = consolidate_duplicates!(repo)
         @test report.n_duplicates == 1
-        @test report.reclaimed_bytes > 0
+        # Nothing is deleted unless delete_files = true, so nothing is reclaimed;
+        # the reclaimable size is what the report can honestly state.
+        @test report.reclaimed_bytes == 0
+        @test report.reclaimable_bytes > 0
         active = [e for e in values(repository_catalog(repo).entries) if e.active]
         @test length(active) == 1
 
@@ -632,6 +655,91 @@ end
         @test plot_bathymetry(repo, :plot_product) isa Plots.Plot
         collection = plot_repository(repo)
         @test haskey(collection, :plot_product)
+    end
+
+    @testset "Regression: repository integrity" begin
+        # The grid spacing is never coarser than the requested resolution.
+        lon, lat = region_axes((-66.0, -60.0, 42.0, 47.0), 2.5)
+        @test lon[1] == -66.0 && lon[end] == -60.0
+        @test lat[1] == 42.0 && lat[end] == 47.0
+        @test (lon[end] - lon[1]) / (length(lon) - 1) <= 2.5 + 1e-9
+        @test (lat[end] - lat[1]) / (length(lat) - 1) <= 2.5 + 1e-9
+
+        # Touching windows have no positive-area intersection.
+        @test region_intersection((0.0, 1.0, 0.0, 1.0), (1.0, 2.0, 0.0, 1.0)) === nothing
+        @test region_intersection((0.0, 1.0, 0.0, 1.0), (0.5, 2.0, 0.0, 1.0)) ==
+              (0.5, 1.0, 0.0, 1.0)
+
+        # A relative root is made absolute, so stored locations reload.
+        mktempdir() do tmp
+            cd(tmp) do
+                repo = BathyRepository(root = "repo_data")
+                ds = elevation_dataset(synthetic_elevation(), TEST_LON, TEST_LAT)
+                meta = BathyProductMeta(key = :rel, source = :etopo, kind = :gridded,
+                                        tier = :raw)
+                store_product!(repo, BathyProduct(meta, ds))
+                @test isabspath(product_entry(repo, :rel).location)
+                @test load_product(repo, :rel).meta.region == region_from_dataset(ds)
+            end
+        end
+
+        # A product carrying another repository's location is rejected.
+        mktempdir() do tmp
+            repo = BathyRepository(root = tmp)
+            foreign = product_path(repo, :foreign; tier = :raw, kind = :gridded) * "_other"
+            ds = elevation_dataset(synthetic_elevation(), TEST_LON, TEST_LAT)
+            meta = BathyProductMeta(key = :foreign, source = :etopo, kind = :gridded,
+                                    tier = :raw, location = foreign)
+            @test_throws ArgumentError store_product!(repo, BathyProduct(meta, ds))
+        end
+
+        # A catalog entry with no digest is refused unless verification is waived.
+        mktempdir() do tmp
+            repo = BathyRepository(root = tmp)
+            ds = elevation_dataset(synthetic_elevation(), TEST_LON, TEST_LAT)
+            store_product!(repo, BathyProduct(
+                BathyProductMeta(key = :nocrc, source = :etopo, kind = :gridded,
+                                 tier = :raw), ds))
+            entry = product_entry(repo, :nocrc)
+            TethysBathy.update_dataset!(repo.catalog, entry.uuid, :checksum => "")
+            @test_throws ArgumentError load_product(repo, :nocrc)
+            @test load_product(repo, :nocrc; verify = false) isa BathyProduct
+        end
+
+        # Duplicate consolidation reports what is reclaimable, deletes only on
+        # request, and never deletes an artefact another active entry uses.
+        mktempdir() do tmp
+            repo = BathyRepository(root = tmp)
+            ds = elevation_dataset(synthetic_elevation(), TEST_LON, TEST_LAT)
+            store_product!(repo, BathyProduct(
+                BathyProductMeta(key = :dup_a, source = :etopo, kind = :gridded,
+                                 tier = :raw), ds); priority = 10)
+            store_product!(repo, BathyProduct(
+                BathyProductMeta(key = :dup_b, source = :etopo, kind = :gridded,
+                                 tier = :raw), ds); priority = 5)
+            dry = consolidate_duplicates!(repo; dry_run = true)
+            @test dry.n_duplicates == 1
+            @test dry.reclaimable_bytes > 0
+            @test dry.reclaimed_bytes == 0
+
+            # Point the duplicate at the winner's artefact: deletion must be refused.
+            winner_loc = TethysBathy.dataset_location(product_entry(repo, :dup_a))
+            TethysBathy.update_dataset!(repo.catalog, product_entry(repo, :dup_b).uuid,
+                                        :location => winner_loc)
+            rep = consolidate_duplicates!(repo; delete_files = true)
+            @test rep.n_duplicates == 1
+            @test ispath(winner_loc)
+        end
+
+        # Polygon geometries (GSHHG style) contribute their exterior ring.
+        poly = GeoInterface.Polygon([[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]])
+        rings = TethysBathy._ring_from_geometry(poly, "poly", :poly)
+        @test length(rings) == 1
+        @test length(rings[1].lons) == 4
+
+        # An unknown distance unit is an error, not kilometres.
+        ring = coastline_ring([0, 1, 1, 0, 0.0], [0, 0, 1, 1, 0.0])
+        @test_throws ArgumentError distance_to_coast(0.5, 0.5, [ring]; unit = :furlong)
     end
 
 end

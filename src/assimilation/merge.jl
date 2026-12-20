@@ -71,8 +71,11 @@ Combine layers into `(elevation, source_index, counts, keys)`.
 - `:minimum_depth`: the shallowest available elevation.
 
 `source_index[i, j]` is the position in `layers` that determined the cell, or
-`0` where no layer covers it. `counts` maps each source key to the number of
-cells it contributed to. Cells no layer covers are `NaN`.
+`0` where no layer covers it. It is filled for `:priority` (the winning layer)
+and for `:maximum_depth`/`:minimum_depth`; the averaging blends (`:weighted`,
+`:mean`) have no single determining layer and leave it `0`. `counts` maps each
+source key to the number of cells it contributed to (positive-weight layers
+only, for `:weighted`). Cells no layer covers are `NaN`.
 """
 function merge_layers(layers::AbstractVector{BathyLayer}; blend::Symbol = :priority)
     shape = _check_layer_shapes(layers)
@@ -121,7 +124,10 @@ function merge_layers(layers::AbstractVector{BathyLayer}; blend::Symbol = :prior
             end
         end
         for layer in layers
-            counts[layer.key] += count(isfinite, layer.elevation)
+            # Only cells the layer actually contributed to: a zero-weight layer
+            # is excluded from the blend and must not be counted as a source.
+            layer.weight > 0.0 &&
+                (counts[layer.key] += count(isfinite, layer.elevation))
         end
     elseif blend === :mean
         value_sum = zeros(shape)
@@ -142,16 +148,23 @@ function merge_layers(layers::AbstractVector{BathyLayer}; blend::Symbol = :prior
         end
     else
         # maximum_depth keeps the smallest elevation; minimum_depth the largest.
-        for layer in layers
+        for (idx, layer) in enumerate(layers)
             for j in 1:n_lat, i in 1:n_lon
                 value = layer.elevation[i, j]
                 isfinite(value) || continue
                 if !isfinite(merged[i, j])
                     merged[i, j] = value
+                    source_index[i, j] = idx
                 elseif blend === :maximum_depth
-                    merged[i, j] = min(merged[i, j], value)
+                    if value < merged[i, j]
+                        merged[i, j] = value
+                        source_index[i, j] = idx
+                    end
                 else
-                    merged[i, j] = max(merged[i, j], value)
+                    if value > merged[i, j]
+                        merged[i, j] = value
+                        source_index[i, j] = idx
+                    end
                 end
             end
         end

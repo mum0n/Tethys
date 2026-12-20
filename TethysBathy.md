@@ -123,6 +123,7 @@ TethysBathy/
 |   `-- resolve.jl            # consumer entry points (repo first)
 |-- scripts/
 |   |-- README.md             # script usage
+|   |-- build_data.jl        # acquire and assimilate the registered data sets
 |   `-- seed_nwa.jl           # populate the repository from a sounding archive
 |-- test/runtests.jl
 `-- TethysBathy.md
@@ -288,6 +289,15 @@ registers it, and returns the product. A stored product is reused unless
 `force = true`; the artefact is not re-downloaded to rebuild an identical
 store.
 
+A whole acquisition-and-assimilation pass is scripted in `scripts/build_data.jl`
+and exposed as `make data`: every requested source is ingested and standardized,
+the gridded sources are merged into one bathymetry product, and the coastline
+sources into one coastline product. The source list, region, resolution, product
+keys, local archive paths, and datum offsets are all command-line or Makefile
+variables, so a run is reproducible from its invocation. Sources on different
+vertical datums are refused before anything is downloaded unless every datum has
+an explicit offset.
+
 # Standardization and harmonization
 
 ## Standardization
@@ -391,8 +401,10 @@ $$
 
 with valid-pair counts from the transform of the tile mask. The tile estimate
 is assigned to the tile centre and spread to cells by nearest centre, trading
-per-cell resolution for two transforms per tile. The test suite validates the
-tile estimator against the exact one on a stationary field.
+per-cell resolution for two transforms per tile. The field is centred on each
+tile's mean before the transform, so the zero-lag term is the variance. The test
+suite exercises both estimators on a stationary field and checks the tile
+estimator's range bounds.
 
 Fields are requested by name from another project:
 
@@ -450,8 +462,10 @@ z_{\min\text{-depth}} = \max_i z_i.
 $$
 
 The merged product records `source_index`, the layer that determined each
-cell, and per-source contribution counts. These are stored with the product,
-so the provenance of a cell is recoverable from the artefact itself.
+cell (for the priority and extreme-depth blends; the averaging blends have no
+single determining layer), and per-source contribution counts. These are
+stored with the product, so the provenance of a cell is recoverable from the
+artefact itself.
 
 ## Consumer resolution
 
@@ -579,9 +593,11 @@ through Tethys backend inference and registers it at the raw tier with
 `migrated_from` recorded in its attributes.
 
 Once registered, byte-identical artefacts are collapsed by
-`consolidate_duplicates!`: entries sharing a SHA-256 digest are grouped, the
-entry with the highest `(priority, tier, updated)` is kept, and the rest are
-deactivated (and optionally deleted). `merge_repository!` folds one
+`consolidate_duplicates!`: entries sharing a SHA-256 digest are grouped, an
+entry whose artefact still exists is preferred, then the highest
+`(priority, tier, updated)`, and the rest are deactivated (and optionally
+deleted). The report separates `reclaimable_bytes` from `reclaimed_bytes`, and
+a file still referenced by an active entry is never deleted. `merge_repository!` folds one
 repository into another, skipping keys that already exist. Nothing is deleted
 unless `delete_files = true` is passed explicitly.
 

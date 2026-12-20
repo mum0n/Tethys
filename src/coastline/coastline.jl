@@ -65,7 +65,9 @@ close_rings(rings) = [close_ring(r) for r in rings]
 """
     ring_bounds(ring) -> BathyRegion
 
-Bounding window of one ring.
+Bounding window of one ring. Longitudes are not wrapped, so a ring crossing the
+antimeridian (for example `179, -179`) reports a nearly global window; such
+rings are not supported by the geometry operations.
 """
 function ring_bounds(ring)
     lon_lo, lon_hi = extrema(ring.lons)
@@ -143,28 +145,27 @@ end
 """
     _ring_from_geometry(geom, name, code) -> Vector{NamedTuple}
 
-Rings represented by a GeoInterface geometry: one ring for a LineString, one
-per part for a MultiLineString, and none for other geometry types.
+Rings represented by a GeoInterface geometry: one ring for a LineString, one per
+part for a MultiLineString, and the exterior ring of each polygon for Polygon
+and MultiPolygon geometries (interior rings are holes and are not returned).
+Other geometry types yield no rings.
 """
 function _ring_from_geometry(geom, name, code)
     trait = GeoInterface.trait(geom)
+    _ring_points = coords -> coastline_ring(
+        [Float64(pt[1]) for pt in coords],
+        [Float64(pt[2]) for pt in coords];
+        name = name, code = code,
+    )
     if trait isa GeoInterface.LineStringTrait
-        coords = GeoInterface.coordinates(geom)
-        return [coastline_ring(
-            [Float64(pt[1]) for pt in coords],
-            [Float64(pt[2]) for pt in coords];
-            name = name, code = code,
-        )]
+        return [_ring_points(GeoInterface.coordinates(geom))]
     elseif trait isa GeoInterface.MultiLineStringTrait
-        rings = NamedTuple[]
-        for part in GeoInterface.coordinates(geom)
-            push!(rings, coastline_ring(
-                [Float64(pt[1]) for pt in part],
-                [Float64(pt[2]) for pt in part];
-                name = name, code = code,
-            ))
-        end
-        return rings
+        return [_ring_points(part) for part in GeoInterface.coordinates(geom)]
+    elseif trait isa GeoInterface.PolygonTrait
+        # coordinates(polygon) is [exterior, holes...]; only the shoreline is kept.
+        return [_ring_points(first(GeoInterface.coordinates(geom)))]
+    elseif trait isa GeoInterface.MultiPolygonTrait
+        return [_ring_points(first(poly)) for poly in GeoInterface.coordinates(geom)]
     end
     return NamedTuple[]
 end
@@ -188,8 +189,8 @@ function coastline_rings(ds::TethysDataset)
             append!(rings, _ring_from_geometry(geoms[i], name, code))
         end
         isempty(rings) && throw(ArgumentError(
-            "Dataset declares a geometry column but no LineString or " *
-            "MultiLineString features were found."))
+            "Dataset declares a geometry column but no LineString, MultiLineString, " *
+            "Polygon or MultiPolygon features were found."))
         return rings
     elseif haskey(ds.variables, "lon") && haskey(ds.variables, "lat")
         lons = vec(ds.variables["lon"].data)

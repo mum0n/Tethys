@@ -52,8 +52,11 @@ plot_coastline(repo::BathyRepository, key::Symbol; kwargs...) =
 
 Makie bathymetry figure for a product; available once Makie is loaded.
 """
-makie_bathymetry(product::BathyProduct; kwargs...) =
-    TethysPlots.makie_bathymetry(product.data; kwargs...)
+function makie_bathymetry(product::BathyProduct; kwargs...)
+    product.meta.kind === :coastline && throw(ArgumentError(
+        "Product $(product.meta.key) is a coastline; use makie_coastline."))
+    return TethysPlots.makie_bathymetry(product.data; kwargs...)
+end
 
 """
     makie_coastline(product::BathyProduct; kwargs...)
@@ -74,7 +77,10 @@ function plot_repository(repo::BathyRepository; tier = nothing, region = nothing
                          kwargs...)
     plots = NamedTuple[]
     for entry in list_products(repo; tier = tier, region = region)
-        get(entry.attributes, "kind", "") == "gridded" || continue
+        # Only coastline tables are excluded; soundings, multibeam, trackline and
+        # point products are Zarr elevation fields that plot_bathymetry handles.
+        kind = String(get(entry.attributes, "kind", ""))
+        (kind == "coastline" || entry.format === :geoparquet) && continue
         product = load_product(repo, entry.key)
         push!(plots, NamedTuple{(entry.key,)}((plot_bathymetry(product; kwargs...),)))
     end

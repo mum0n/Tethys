@@ -102,7 +102,8 @@ simplify_rings(rings; tolerance::Real = 0.001) =
     ring_signature(ring; digits = 6) -> Tuple
 
 Coordinate-rounded identity of a ring, used to recognize duplicates that differ
-only by floating-point noise or by segmentation.
+only by floating-point noise. Segmentation, a rotated start point or reversed
+orientation all change the signature and are not recognized as duplicates.
 """
 function ring_signature(ring; digits::Int = 6)
     lons = [round(v; digits = digits) for v in ring.lons]
@@ -151,10 +152,12 @@ function land_mask(lons, lats, rings; closed_only::Bool = true)
     lon = sort(Float64.(collect(lons)))
     lat = sort(Float64.(collect(lats)))
     mask = falses(length(lat), length(lon))
+    n_closed = 0
     for ring in rings
         if closed_only && !is_closed_ring(ring)
             continue
         end
+        n_closed += 1
         b = ring_bounds(ring)
         i0 = searchsortedfirst(lon, b[1])
         i1 = searchsortedlast(lon, b[2])
@@ -166,6 +169,10 @@ function land_mask(lons, lats, rings; closed_only::Bool = true)
                 mask[j, i] = true
             end
         end
+    end
+    if closed_only && n_closed == 0 && !isempty(rings)
+        @warn "land_mask: every ring is open, so no containment was tested; the " *
+              "mask is all false. Close the rings or pass closed_only = false."
     end
     return (mask = mask, lon = lon, lat = lat)
 end
@@ -275,7 +282,9 @@ or metres (`unit = :m`).
 """
 function distance_to_coast(lon::Real, lat::Real, rings; unit::Symbol = :km)
     d = nearest_coast_point(lon, lat, rings).distance_km
-    return unit === :m ? 1000.0 * d : d
+    unit === :km && return d
+    unit === :m && return 1000.0 * d
+    throw(ArgumentError("Unknown distance unit $(repr(unit)). Accepted: :km, :m."))
 end
 
 """

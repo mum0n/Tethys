@@ -89,6 +89,22 @@ plot_bathymetry(product; hillshade = true, contours = true)
 plot_coastline(coast)
 ```
 
+The same workflow from the shell:
+
+```bash
+make sources   # print the source registry
+make data DATA_FLAGS=--dry-run          # print the acquisition plan
+make data                              # acquire, standardize and assimilate
+make repo                              # describe the local repository
+```
+
+`make data` reads `REGION`, `RESOLUTION_ARCSEC`, `DATA_SOURCES`, `DATA_KEY`,
+`COASTLINE_KEY`, `DATA_BLEND`, `DATA_PATHS`, `DATA_DATUM_OFFSETS` and
+`DATA_FLAGS` (see the Makefile header). Mixing vertical datums requires an
+explicit offset for every datum, for example
+`DATA_DATUM_OFFSETS="MSL=0.0,Chart Datum=1.5"`; the script refuses the run
+before downloading anything when one is missing.
+
 ## Repository layout
 
 The repository follows the medallion tiers of the shared lakehouse, expressed

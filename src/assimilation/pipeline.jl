@@ -33,6 +33,9 @@ function resolve_assimilation_sources(
     for key in bathy_source_keys()
         BATHY_SOURCES[key].kind === :coastline && continue
         key in keys && continue
+        # :chs is the same underlying product as :nwa; adding both would
+        # double-count identical soundings.
+        key === :chs && :nwa in keys && continue
         haskey(paths, key) && push!(keys, key)
     end
     sort!(keys; by = k -> (-source_priority(k; overrides = config.priority), string(k)))
@@ -102,11 +105,18 @@ function assimilate_bathymetry(
             # but an explicitly requested source must still fail loudly.
             key in requested && rethrow(err)
             push!(skipped, key)
-            verbose && println("TethysBathy: skipping $(key): ", sprint(showerror, err))
+            # Warn regardless of `verbose`: a skipped source silently changes the
+            # product, and a corrupt archive must not look like an unavailable one.
+            @warn "TethysBathy: skipping $(key): $(sprint(showerror, err))"
             continue
         end
+        # Prefer the datum recorded on the standardized product: the registry's
+        # static value can be stale for a product seeded with an explicit datum.
+        layer_datum = let d = get(standardized.data.attrs, "vertical_datum", nothing)
+            isnothing(d) ? src.vertical_datum : String(d)
+        end
         harmonized = harmonize_elevation(
-            standardized.data, config; datum = src.vertical_datum)
+            standardized.data, config; datum = layer_datum)
         if harmonized.coverage == 0.0
             if key in requested
                 throw(ArgumentError(
@@ -120,8 +130,8 @@ function assimilate_bathymetry(
         priority = source_priority(key; overrides = config.priority)
         weight = get(config.weights, key, 1.0)
         push!(layers, BathyLayer(key, harmonized.elevation, priority, weight,
-                                 src.vertical_datum))
-        push!(datums, src.vertical_datum)
+                                 layer_datum))
+        push!(datums, layer_datum)
         verbose && println("TethysBathy: harmonized $(key) " *
                            "($(round(100 * harmonized.coverage; digits = 1))% coverage, " *
                            "datum $(src.vertical_datum), offset $(harmonized.offset) m)")
@@ -151,34 +161,64 @@ function assimilate_bathymetry(
     )
 
     elevation = qa.elevation
+    # A product with no finite cell is not a product; storing it would make a
+    # later `resolve_bathymetry` return an all-NaN field as if it were covered.
+    any(isfinite, elevation) || throw(ArgumentError(
+        "Quality control left no finite elevation cells for region $(region); " *
+        "check the source coverage, depth bounds and datum offsets."))
     if config.smooth_passes > 0
-        elevation = smooth_bathymetry(
-            elevation;
-            passes = config.smooth_passes,
-            alpha = config.smooth_alpha,
-            h_min = config.min_depth,
-            h_max = isfinite(config.max_depth) ? config.max_depth : 0.0,
-        )
+        if any(!isfinite, elevation)
+            # Tethys's smoother adds NaN neighbours into its weighted sum, so
+            # every pass would grow the gaps instead of smoothing the field.
+            @warn "Smoothing skipped: the field has missing cells and the smoother " *
+                  "propagates NaN. Set fill_missing = true or smooth_passes = 0."
+        else
+            elevation = smooth_bathymetry(
+                elevation;
+                passes = config.smooth_passes,
+                alpha = config.smooth_alpha,
+                h_min = config.min_depth,
+                h_max = isfinite(config.max_depth) ? config.max_depth : 0.0,
+            )
+        end
     end
 
     lon, lat = target_axes(config)
+    used_keys = [layer.key for layer in layers]
+    unique_datums = sort!(unique(datums))
+    resolved_datum = length(unique_datums) == 1 ? unique_datums[1] :
+                     "harmonized:" * join(unique_datums, ",")
+    applied_offsets = Dict(d => datum_offset(config, d) for d in unique_datums)
     attrs = Dict{String, Any}(
         "title" => "Assimilated bathymetry $(config.key)",
-        "assimilation_sources" => join(string.(source_keys), ","),
+        # Only the layers that actually contributed; skipped sources are not part
+        # of the product's provenance.
+        "assimilation_sources" => join(string.(used_keys), ","),
         "blend" => string(config.blend),
         "resolution_deg" => config.resolution_deg,
         "datum_offsets" => JSON.json(Dict(string(k) => v
                                           for (k, v) in config.datum_offsets)),
+        "datum_offsets_applied" => JSON.json(applied_offsets),
         "source_contributions" => JSON.json(Dict(string(k) => v
                                                  for (k, v) in merged.counts)),
         "quality_control" => JSON.json(Dict(string(k) => v
                                             for (k, v) in pairs(qa.report))),
-        "vertical_datum" => "harmonized",
+        "vertical_datum" => resolved_datum,
         "regional_sources_included" => regional,
         "created" => string(Dates.now()),
     )
     data = elevation_dataset(elevation, lon, lat;
                              varname = config.varname, attrs = attrs)
+    if any(>(0), merged.source_index)
+        # Cell-level provenance: which layer determined each cell.
+        data.variables["source_index"] = TethysArray(
+            Int32.(merged.source_index), (data.dims[:lon], data.dims[:lat]), data.crs,
+            Dict{String, Any}(
+                "long_name" => "Contributing layer index (1-based; 0 = uncovered)",
+                "layer_keys" => join(string.(merged.keys), ","),
+            ),
+        )
+    end
     if !isempty(config.terrain_variables)
         add_terrain!(data; variables = config.terrain_variables,
                      window = config.terrain_window)
@@ -191,12 +231,12 @@ function assimilate_bathymetry(
         variables = dataset_variables(data),
         region = region,
         resolution_deg = config.resolution_deg,
-        vertical_datum = "harmonized",
-        derived_from = source_keys,
+        vertical_datum = resolved_datum,
+        derived_from = used_keys,
         provider = "TethysBathy.jl",
         license = "Composite; see contributing sources",
         attrs = Dict{String, Any}(
-            "notes" => "Assimilated from $(join(string.(source_keys), ", ")).",
+            "notes" => "Assimilated from $(join(string.(used_keys), ", ")).",
             "blend" => string(config.blend),
         ),
     )
@@ -264,7 +304,8 @@ function assimilate_coastline(
             "Source $(src.key) is a $(src.kind) source, not a coastline."))
         standardized = standardize_product!(
             repo, src.key;
-            force = force, region = region_n, verbose = verbose,
+            force = force, region = region_n, resolution = resolution,
+            verbose = verbose,
         )
         push!(collections, coastline_rings(standardized.data))
         push!(source_keys, src.key)
@@ -320,7 +361,9 @@ function coastline_bundle(
         src = bathy_source(source)
         src.kind === :coastline || throw(ArgumentError(
             "Source $(src.key) is a $(src.kind) source, not a coastline."))
-        standardized = standardize_product!(repo, src.key; region = normalize_region(region))
+        standardized = standardize_product!(repo, src.key;
+                                            region = normalize_region(region),
+                                            resolution = resolution)
         push!(collections, coastline_rings(standardized.data))
     end
     rings = filter_rings_by_region(merge_rings(collections...), normalize_region(region))

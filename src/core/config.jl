@@ -34,10 +34,12 @@ methods are known. Every failure raises `ArgumentError` naming the offending
 field.
 """
 function validate_assimilation_config(config::AssimilationConfig)
-    normalize_region(config.region)
+    # Validate the normalized window: a reversed (but valid) region would
+    # otherwise fail with a misleading "span is smaller than the resolution".
+    region_n = normalize_region(config.region)
     config.resolution_deg > 0 || throw(ArgumentError(
         "resolution_deg must be positive; got $(config.resolution_deg)."))
-    region_axes(config.region, config.resolution_deg)
+    region_axes(region_n, config.resolution_deg)
     length(unique(config.sources)) == length(config.sources) || throw(ArgumentError(
         "sources contains duplicates: $(config.sources)."))
     config.blend in BLEND_METHODS || throw(ArgumentError(
@@ -52,6 +54,10 @@ function validate_assimilation_config(config::AssimilationConfig)
     for (key, value) in config.weights
         isfinite(value) && value >= 0.0 || throw(ArgumentError(
             "Weight for source $(key) must be finite and non-negative; got $(value)."))
+    end
+    for (key, value) in config.priority
+        value >= 0 || throw(ArgumentError(
+            "Priority for source $(key) must be non-negative; got $(value)."))
     end
     0.0 <= config.smooth_alpha <= 1.0 || throw(ArgumentError(
         "smooth_alpha must lie in [0, 1]; got $(config.smooth_alpha)."))
@@ -108,7 +114,9 @@ function _config_table(config::AssimilationConfig)
         "smooth_passes" => config.smooth_passes,
         "smooth_alpha" => config.smooth_alpha,
         "key" => string(config.key),
-        "tier" => string(config.tier),
+        # Canonical spelling, so a saved :gold reloads as :derived rather than
+        # depending on the loader's alias table.
+        "tier" => string(resolve_tier(config.tier)),
         "force" => config.force,
         "despike_threshold" => config.despike_threshold,
         "fill_missing" => config.fill_missing,

@@ -68,9 +68,14 @@ function discover_legacy_products(
     pattern::Regex = LEGACY_PRODUCT_PATTERN,
 )
     found = NamedTuple[]
+    # A bare String would be iterated as characters.
+    roots isa AbstractString && (roots = (roots,))
     for root in roots
         root_str = String(root)
-        isdir(root_str) || continue
+        if !isdir(root_str)
+            @warn "discover_legacy_products: $(root_str) is not a directory; skipped."
+            continue
+        end
         _scan_products!(found, root_str, root_str, 0, max_depth, pattern)
     end
     unique!(found)
@@ -140,7 +145,10 @@ The payload is read through Tethys' backend inference, so Zarr, NetCDF,
 GeoParquet, and Arrow artefacts are accepted. Key, kind, and tier default from
 the path: the name is classified by `_classify_legacy_name`, and the artefact
 is registered at the raw tier so the original bytes remain the provenance
-record. `dry_run` returns the would-be product metadata with an empty payload.
+record. `vertical_datum`, `provider`, `license` and `attrs` default to
+conservative legacy values and are passed through when an existing repository
+entry is consolidated, so its metadata is not discarded. `dry_run` returns the
+loaded product without storing or registering it.
 """
 function migrate_legacy_product!(
     repo::BathyRepository,
@@ -149,6 +157,10 @@ function migrate_legacy_product!(
     source::Symbol = :legacy,
     tier = :raw,
     priority::Int = 0,
+    vertical_datum::AbstractString = "unknown",
+    provider::AbstractString = "legacy migration",
+    license::AbstractString = "unknown",
+    attrs = Dict{String, Any}(),
     dry_run::Bool = false,
     verbose::Bool = true,
 )
@@ -163,17 +175,21 @@ function migrate_legacy_product!(
         key = product_key, source = source, kind = kind,
         tier = resolve_tier(tier), variables = dataset_variables(ds),
         region = region, resolution_deg = resolution,
-        vertical_datum = "unknown", provider = "legacy migration",
-        license = "unknown",
-        attrs = Dict{String, Any}(
-            "migrated_from" => abspath(path),
-            "notes" => "Consolidated from a legacy Tethys* artefact.",
+        vertical_datum = String(vertical_datum),
+        provider = String(provider),
+        license = String(license),
+        attrs = merge(
+            Dict{String, Any}(
+                "migrated_from" => abspath(path),
+                "notes" => "Consolidated from a legacy Tethys* artefact.",
+            ),
+            Dict{String, Any}(String(k) => v for (k, v) in attrs),
         ),
     )
     if dry_run || has_product(repo, product_key)
         if has_product(repo, product_key) && !dry_run
-            verbose && println("TethysBathy: $(product_key) already registered; " *
-                               "keeping the existing entry")
+            @warn "TethysBathy: $(product_key) already registered; keeping the " *
+                  "existing entry. The artefact at $(path) was not migrated."
             return load_product(repo, product_key)
         end
         return BathyProduct(meta, ds)
@@ -223,18 +239,32 @@ function consolidate_duplicates!(repo::BathyRepository;
     n_duplicates = 0
     n_removed = 0
     reclaimed = 0
+    reclaimable = 0
     kept = Symbol[]
     for (checksum, group) in groups
         length(group) < 2 && continue
-        sort!(group; by = e -> (-e.priority, -tier_rank(e.tier), -Dates.value(e.updated)))
+        # Prefer a winner whose artefact actually exists: deactivating the only
+        # readable copy because a stale entry outranks it loses the data.
+        sort!(group; by = e -> (!ispath(dataset_location(e)), -e.priority,
+                                -tier_rank(e.tier), -Dates.value(e.updated)))
         winner = first(group)
         push!(kept, winner.key)
         for loser in group[2:end]
             n_duplicates += 1
-            reclaimed += _path_bytes(loser.location)
+            loser_loc = dataset_location(loser)
+            bytes = _path_bytes(loser_loc)
+            reclaimable += bytes
             dry_run && continue
-            if delete_files && !isempty(loser.location) && ispath(loser.location)
-                rm(loser.location; force = true, recursive = true)
+            shared = any(e -> e.uuid != loser.uuid && e.active &&
+                              normpath(dataset_location(e)) == normpath(loser_loc),
+                         entries)
+            if delete_files && !isempty(loser_loc) && ispath(loser_loc)
+                if shared
+                    @warn "Not deleting $(loser_loc): another active catalog entry uses it."
+                else
+                    rm(loser_loc; force = true, recursive = true)
+                    reclaimed += bytes
+                end
             end
             update_dataset!(repo.catalog, loser.uuid, :active => false)
             n_removed += 1
@@ -246,6 +276,7 @@ function consolidate_duplicates!(repo::BathyRepository;
         n_duplicates = n_duplicates,
         n_removed = n_removed,
         reclaimed_bytes = reclaimed,
+        reclaimable_bytes = reclaimable,
         kept = kept,
     )
 end
@@ -269,11 +300,19 @@ function merge_repository!(destination::BathyRepository, source::BathyRepository
             continue
         end
         location = dataset_location(entry)
-        ispath(location) || continue
+        if !ispath(location)
+            @warn "merge_repository!: $(entry.key) points to $(location), which does not " *
+                  "exist; skipped."
+            n_skipped += 1
+            continue
+        end
         source_key = Symbol(get(entry.attributes, "source", string(entry.key)))
         dry_run || migrate_legacy_product!(
             destination, location; key = entry.key, source = source_key,
-            tier = entry.tier, priority = entry.priority, verbose = false,
+            tier = entry.tier, priority = entry.priority,
+            vertical_datum = String(get(entry.attributes, "vertical_datum", "unknown")),
+            provider = entry.source, license = entry.license,
+            attrs = entry.attributes, verbose = false,
         )
         n_copied += 1
         bytes += _path_bytes(location)

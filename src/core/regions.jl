@@ -17,6 +17,10 @@ Reorder the longitude and latitude pairs of `region` into ascending order and
 return it as a `BathyRegion`. A degenerate axis (equal bounds) is an error: a
 window with zero width or height contains no cells and silently produces an
 empty product.
+
+Longitudes are not wrapped: a window written as `(170, -170)` is reordered to
+`(-170, 170)`, which spans 340° rather than the 20° across the antimeridian.
+Windows crossing the antimeridian are not supported and must be split.
 """
 function normalize_region(region)::BathyRegion
     length(region) == 4 || throw(ArgumentError(
@@ -54,11 +58,15 @@ end
 """
     region_intersection(a, b) -> Union{BathyRegion, Nothing}
 
-The overlap of two windows, or `nothing` when they are disjoint.
+The positive-area overlap of two windows, or `nothing` when they are disjoint or
+only touch. A zero-width or zero-height overlap is not returned, because every
+other region entry point rejects degenerate windows.
 """
 function region_intersection(a::BathyRegion, b::BathyRegion)
     region_intersects(a, b) || return nothing
-    return (max(a[1], b[1]), min(a[2], b[2]), max(a[3], b[3]), min(a[4], b[4]))
+    overlap = (max(a[1], b[1]), min(a[2], b[2]), max(a[3], b[3]), min(a[4], b[4]))
+    (overlap[1] < overlap[2] && overlap[3] < overlap[4]) || return nothing
+    return overlap
 end
 
 """
@@ -96,8 +104,9 @@ region_contains_region(outer::BathyRegion, inner::BathyRegion)::Bool =
     region_axes(region, resolution) -> (lon, lat)
 
 Cell-centred coordinate vectors for a regular grid covering `region` at
-`resolution` degrees. The end points are included when they fall on the grid
-and the vectors always have at least two elements.
+`resolution` degrees. The end points are always included, so the actual spacing
+is at most `resolution` (exactly it when the span is a multiple) and the whole
+requested window is covered. The vectors always have at least two elements.
 """
 function region_axes(region::BathyRegion, resolution::Real)
     resolution > 0 || throw(ArgumentError(
@@ -108,8 +117,10 @@ function region_axes(region::BathyRegion, resolution::Real)
     (region[4] - region[3]) >= resolution || throw(ArgumentError(
         "Region latitude span $(region[4] - region[3]) is smaller than the " *
         "resolution $(resolution); the grid would have one row."))
-    n_lon = round(Int, (region[2] - region[1]) / resolution) + 1
-    n_lat = round(Int, (region[4] - region[3]) / resolution) + 1
+    # `ceil`, not `round`: rounding down would give a spacing coarser than the
+    # requested resolution, and the product would claim a resolution it does not have.
+    n_lon = ceil(Int, (region[2] - region[1]) / resolution) + 1
+    n_lat = ceil(Int, (region[4] - region[3]) / resolution) + 1
     return (collect(range(region[1], region[2]; length = n_lon)),
             collect(range(region[3], region[4]; length = n_lat)))
 end

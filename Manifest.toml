@@ -2,7 +2,7 @@
 
 julia_version = "1.13.4"
 manifest_format = "2.1"
-project_hash = "1118a76541201334c33242762d3460a2cdf66eee"
+project_hash = "40968a4d7ba8323e9c24f0dfb1590c897243e7d8"
 
 [[deps.AbstractFFTs]]
 deps = ["LinearAlgebra"]
@@ -1921,7 +1921,7 @@ version = "0.1.0"
     Shapefile = "8e980c4a-a4fe-5da2-b3a7-4b4b0353a2f4"
 
 [[deps.TethysBathy]]
-deps = ["DataFrames", "Dates", "FFTW", "GeoInterface", "Interpolations", "JSON", "LinearAlgebra", "Random", "SHA", "SpecialFunctions", "Statistics", "TOML", "Tethys", "TethysClimateData", "TethysPlots"]
+deps = ["DataFrames", "Dates", "FFTW", "GeoInterface", "JSON", "LinearAlgebra", "Random", "SHA", "SpecialFunctions", "Statistics", "TOML", "Tethys", "TethysClimateData", "TethysPlots"]
 path = "."
 uuid = "2efb55ec-9b79-4990-8a0a-a9567198e9e8"
 version = "0.1.0"

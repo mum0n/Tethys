@@ -71,7 +71,9 @@ function read_trackline_table(
         fields = _split_fields(text)
         numeric = _numeric_row(fields)
         if numeric === nothing
-            header === nothing || throw(ArgumentError(
+            # A header can only be the first non-comment line. Accepting one
+            # after numeric rows would swallow a malformed data row (e.g. `NA`).
+            (header === nothing && isempty(rows)) || throw(ArgumentError(
                 "Line $(line_no) of $(path) is neither numeric data nor a header: $(text)"))
             header = [strip(f) for f in fields]
             continue
@@ -155,12 +157,16 @@ function grid_trackline_points(
     lon_axis::AbstractVector,
     lat_axis::AbstractVector,
 )
+    issorted(lon_axis) && issorted(lat_axis) || throw(ArgumentError(
+        "Binning axes must be ascending."))
     sums = zeros(Float64, length(lon_axis), length(lat_axis))
     counts = zeros(Int, length(lon_axis), length(lat_axis))
     for row in eachrow(df)
+        # Check coordinates BEFORE binning: `_nearest_index` maps NaN to the
+        # last axis element, which would invent a sounding at the grid edge.
+        (isfinite(row.lon) && isfinite(row.lat) && isfinite(row.elevation)) || continue
         i = _nearest_index(lon_axis, row.lon)
         j = _nearest_index(lat_axis, row.lat)
-        isfinite(row.elevation) || continue
         sums[i, j] += row.elevation
         counts[i, j] += 1
     end
@@ -375,7 +381,6 @@ function acquire_source(
     kwargs...,
 )
     key = _source_key(source)
-    src = BATHY_SOURCES[key]
     lon_range = (region[1], region[2])
     lat_range = (region[3], region[4])
 
@@ -388,7 +393,9 @@ function acquire_source(
                                   lat_range = lat_range, output_path = destination,
                                   force = force, verbose = verbose, kwargs...)
     elseif key === :natural_earth
-        return fetch_natural_earth_coastline(;
+        # Not exported by TethysClimateData; qualify it rather than relying on
+        # a name that is not in this module's namespace.
+        return TethysClimateData.fetch_natural_earth_coastline(;
             lon_range = lon_range, lat_range = lat_range,
             resolution = resolution, output_path = destination,
             force = force, verbose = verbose)
@@ -460,21 +467,49 @@ function ingest_source!(
 
     destination =
         product_path(repo, product_key; tier = canonical_tier, kind = src.kind)
-    force && ispath(destination) && rm(destination; force = true, recursive = true)
 
-    ds = acquire_source(
-        src.key;
-        region = region_n,
-        destination = destination,
-        path = path,
-        force = force,
-        verbose = verbose,
-        kwargs...,
-    )
+    # --force replaces the stored artefact, but it must not destroy the old one
+    # before the new acquisition has succeeded: move it aside and restore it if
+    # the driver fails.
+    backup = nothing
+    if force && ispath(destination)
+        backup = destination * ".bak"
+        ispath(backup) && rm(backup; force = true, recursive = true)
+        mv(destination, backup)
+    end
+    ds = try
+        acquire_source(
+            src.key;
+            region = region_n,
+            destination = destination,
+            path = path,
+            force = force,
+            verbose = verbose,
+            kwargs...,
+        )
+    catch err
+        if !isnothing(backup) && ispath(backup)
+            ispath(destination) && rm(destination; force = true, recursive = true)
+            mv(backup, destination)
+        end
+        rethrow(err)
+    end
+    !isnothing(backup) && ispath(backup) && rm(backup; force = true, recursive = true)
 
     resolution = src.kind === :coastline ? nothing : dataset_resolution(ds)
     if resolution === nothing && src.resolution_arcsec !== nothing
         resolution = src.resolution_arcsec / 3600.0
+    end
+    # Register what the payload covers, not what was requested: a local archive
+    # may span less than the request, and the catalog bounds drive later queries.
+    payload_region = try
+        src.kind === :coastline ? coastline_region(ds) : region_from_dataset(ds)
+    catch
+        region_n
+    end
+    # The dataset's own datum wins over the registry's static value.
+    payload_datum = let d = get(ds.attrs, "vertical_datum", nothing)
+        isnothing(d) ? src.vertical_datum : String(d)
     end
     meta = BathyProductMeta(
         key = product_key,
@@ -482,9 +517,9 @@ function ingest_source!(
         kind = src.kind,
         tier = canonical_tier,
         variables = dataset_variables(ds),
-        region = region_n,
+        region = payload_region,
         resolution_deg = resolution,
-        vertical_datum = src.vertical_datum,
+        vertical_datum = payload_datum,
         provider = src.provider,
         license = src.license,
         attrs = Dict{String, Any}(
