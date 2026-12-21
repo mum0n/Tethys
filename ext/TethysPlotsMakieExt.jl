@@ -8,8 +8,7 @@ module TethysPlotsMakieExt
 
 using Makie
 using Tethys
-using TethysClimateData
-using TethysPlots
+using Tethys: TethysClimateData, TethysPlots
 
 """
     makie_bathymetry(lon, lat, elevation; cmap = :viridis, clims = nothing,
