@@ -5,13 +5,13 @@
 # A synthetic 4 x 3 areal tessellation on a small geographic window is used as
 # the common spatial domain. Figures are written to the media/ directory.
 #
-# Usage (from the TethysPlots project root):
-#     julia --project=. media/generate_figures.jl
+# Usage (from the Tethys project root):
+#     julia --project=. media/generate_plots_figures.jl
 # =============================================================================
 
 ENV["GKSwstype"] = "100"  # Headless GR backend
 
-using TethysPlots
+using Tethys
 using Plots
 using Graphs
 using SparseArrays

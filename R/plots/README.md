@@ -5,11 +5,11 @@ graphics; interactive maps are standalone Leaflet HTML documents assembled as
 strings. No external R package is required beyond the R distribution.
 
 This is a source-only port: there is no `DESCRIPTION` or `NAMESPACE`, and no
-package installation. Source the loader from the TethysPlots project root (or
+package installation. Source the loader from the Tethys project root (or
 from this directory):
 
 ```r
-source("R/TethysPlots.R")
+source("R/plots/TethysPlots.R")
 ```
 
 The loader finds the other files relative to its own location when sourced, and

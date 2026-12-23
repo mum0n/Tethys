@@ -1,7 +1,7 @@
 # =============================================================================
 #  scripts/seed_nwa.jl -- seed the TethysBathy repository with CHS soundings
 #
-#  Usage, from the TethysBathy project root:
+#  Usage, from the Tethys project root:
 #      julia --project=. scripts/seed_nwa.jl [options] [path-to-soundings]
 #
 #  Without a path the shared lakehouse copy of the Northwest Atlantic CHS
@@ -21,7 +21,7 @@
 #      --dry-run                 print the plan without writing anything
 # =============================================================================
 
-using TethysBathy
+using Tethys
 
 options = Dict{String, String}()
 flags = Set{String}()

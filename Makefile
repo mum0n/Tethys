@@ -1,45 +1,48 @@
 # =============================================================================
-# Tethys manuscript build
+# Tethys manuscript and package build
 #
-#   make            regenerate figures and build the PDF
-#   make figures    regenerate all demonstration figures
-#   make pdf        build Tethys.pdf
-#   make html       build a standalone HTML version
-#   make docx       build a Word version
-#   make epub       build an EPUB version
-#   make view       open the PDF
-#   make clean      remove LaTeX and pandoc intermediates
-#   make pull       fetch and merge the latest changes from GitHub
-#   make push       upload local commits to GitHub
+#   make              regenerate figures and build Tethys.pdf
+#   make figures      regenerate all demonstration figures in media/
+#   make pdf          build Tethys.pdf
+#   make html         build a standalone HTML version
+#   make docx         build a Word version
+#   make epub         build an EPUB version
+#   make test         run the Julia test suite
+#   make instantiate  instantiate the Julia project environment
+#   make view         open the PDF
+#   make clean        remove LaTeX and pandoc intermediates
+#   make pull         fetch and merge the latest changes from GitHub
+#   make push         upload local commits to GitHub
 #
-# Requirements: Julia (for figures), pandoc, and a LaTeX installation
-# providing lualatex (for the PDF target). Figure generation runs in the
-# sibling TethysPlots project environment, which provides Plots.jl and the
-# Tethys visualization layer.
+# Requirements: Julia (for figures and tests), pandoc, and a LaTeX
+# installation providing lualatex (for the PDF target).
 # =============================================================================
 
-PAPER      = Tethys
-MD         = $(PAPER).md
-PDF        = $(PAPER).pdf
-HTML       = $(PAPER).html
-DOCX       = $(PAPER).docx
-EPUB       = $(PAPER).epub
-BIB        = references.bib
-FIGDIR     = media
-FIG_SCRIPT = $(FIGDIR)/generate_figures.jl
-FIG_PROJECT ?= ../TethysPlots
+PAPER       = Tethys
+MD          = $(PAPER).md
+PDF         = $(PAPER).pdf
+HTML        = $(PAPER).html
+DOCX        = $(PAPER).docx
+EPUB        = $(PAPER).epub
+BIB         = references.bib
+FIGDIR      = media
+FIG_SCRIPT  = $(FIGDIR)/generate_figures.jl
+PROJECT    ?= .
+FIG_PROJECT ?= $(PROJECT)
 
-PANDOC      ?= pandoc
-PDFENGINE   ?= lualatex
-JULIA       ?= julia
+PANDOC     ?= pandoc
+PDFENGINE  ?= lualatex
+JULIA      ?= julia
 
 PANDOC_COMMON = --from=markdown+tex_math_dollars+tex_math_single_backslash --citeproc --bibliography=$(BIB)
 PANDOC_PDF    = $(PANDOC_COMMON) --standalone --pdf-engine=$(PDFENGINE)
 PANDOC_HTML   = $(PANDOC_COMMON) --standalone --to=html5 --mathjax --embed-resources
 
-.PHONY: all figures pdf html docx epub view clean push pull
+.PHONY: all figures pdf html docx epub test instantiate view clean pull push
 
 all: pdf
+
+# ---- Figures and documents --------------------------------------------------
 
 # Figures are regenerated before the PDF so that the manuscript never embeds
 # stale images. The Julia script is idempotent.
@@ -47,6 +50,9 @@ figures:
 	$(JULIA) --project=$(FIG_PROJECT) $(FIG_SCRIPT)
 
 pdf: $(PDF)
+html: $(HTML)
+docx: $(DOCX)
+epub: $(EPUB)
 
 $(PDF): $(MD) $(BIB) figures
 	$(PANDOC) $(MD) $(PANDOC_PDF) --output=$(PDF)
@@ -60,9 +66,23 @@ $(DOCX): $(MD) $(BIB)
 $(EPUB): $(MD) $(BIB)
 	$(PANDOC) $(MD) $(PANDOC_COMMON) --to=epub --toc --output=$(EPUB)
 
-html: $(HTML)
-docx: $(DOCX)
-epub: $(EPUB)
+# ---- Environment and tests --------------------------------------------------
+
+instantiate:
+	$(JULIA) --project=$(PROJECT) -e "using Pkg; Pkg.instantiate()"
+
+test:
+	$(JULIA) --project=$(PROJECT) -e "using Pkg; Pkg.test()"
+
+# ---- Git synchronization ----------------------------------------------------
+
+pull:
+	git pull
+
+push:
+	git push
+
+# ---- Utilities --------------------------------------------------------------
 
 ifeq ($(OS),Windows_NT)
 view: $(PDF)
@@ -77,14 +97,3 @@ view: $(PDF)
 clean:
 	rm -f *.aux *.bbl *.bcf *.blg *.log *.out *.run.xml *.spl *.toc *.lof *.lot *.fls *.fdb_latexmk
 endif
-
-# =============================================================================
-# Git synchronization
-# =============================================================================
-
-pull:
-	git pull
-
-push:
-	git push
-

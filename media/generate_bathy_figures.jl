@@ -12,8 +12,6 @@
 ENV["GKSwstype"] = "100"  # headless GR
 
 using Tethys
-using TethysPlots
-using TethysBathy
 using Statistics
 
 const FIGDIR = joinpath(@__DIR__, "figures")

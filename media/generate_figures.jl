@@ -7,14 +7,12 @@
 # through TethysPlots. All outputs are written next to this file.
 #
 # Usage (from the Tethys project root):
-#     julia --project=../TethysPlots media/generate_figures.jl
+#     julia --project=. media/generate_figures.jl
 # =============================================================================
 
 ENV["GKSwstype"] = "100"  # Headless GR backend
 
 using Tethys
-using TethysPlots
-using TethysClimateData
 using Plots
 using DataFrames
 using Graphs

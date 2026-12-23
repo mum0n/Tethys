@@ -1,8 +1,8 @@
 # Smoke test for the R port of TethysPlots.
-# Run from the TethysPlots project root:
-#     Rscript R/test_port.R
+# Run from the Tethys project root:
+#     Rscript R/plots/test_port.R
 
-source("R/TethysPlots.R")
+source("R/plots/TethysPlots.R")
 
 # Base graphics draw on the default device. Use a null PDF device so the
 # smoke test does not leave Rplots.pdf in the project root.

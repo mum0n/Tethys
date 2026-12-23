@@ -34,7 +34,7 @@ function storage_config()::Dict{String, Any}
     path = storage_file_path()
     isfile(path) || throw(ArgumentError(
         "Storage configuration file not found: $path. " *
-        "Create it (see the template shipped with TethysClimateData) to declare store_root."
+        "Create it (see the template shipped with Tethys) to declare store_root."
     ))
     parsed = try
         TOML.parsefile(path)
@@ -93,6 +93,7 @@ A boolean assimilation option from `default_storage.toml`, with a default when u
 (e.g. `verify_checksum`). Returns `default` if the key is missing.
 """
 function storage_option(name::AbstractString, default::Bool)::Bool
+    isfile(storage_file_path()) || return default
     cfg = storage_config()
     haskey(cfg, name) ? Bool(cfg[name]) : default
 end

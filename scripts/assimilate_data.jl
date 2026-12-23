@@ -25,7 +25,7 @@
 #  ~/.copernicusmarine should still be able to run the keyless part.
 # ==============================================================================
 
-using TethysClimateData
+using Tethys
 
 const DEFAULT_LON_RANGE = (-71.0, -53.0)
 const DEFAULT_LAT_RANGE = (40.0, 48.5)

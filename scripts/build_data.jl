@@ -1,7 +1,7 @@
 # =============================================================================
 #  scripts/build_data.jl -- acquire and assimilate the registered data sets
 #
-#  Usage, from the TethysBathy project root:
+#  Usage, from the Tethys project root:
 #      julia --project=. scripts/build_data.jl --region=<w,e,s,n> [options]
 #
 #  For every requested source the script ingests the artefact into the local
@@ -26,7 +26,7 @@
 #      --dry-run                   print the plan without writing anything
 # =============================================================================
 
-using TethysBathy
+using Tethys
 
 options = Dict{String, String}()
 flags = Set{String}()

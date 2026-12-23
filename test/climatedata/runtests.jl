@@ -12,7 +12,7 @@ using Tethys: TethysClimateData
         @test store_path("etopo") == joinpath(root, "etopo")
         @test haskey(storage_config(), "store_root")
         @test storage_file_path() == normpath(joinpath(
-            dirname(dirname(pathof(TethysClimateData))), "default_storage.toml")) ||
+            Base.pkgdir(TethysClimateData), "default_storage.toml")) ||
               isfile(storage_file_path())
     end
 
