@@ -745,7 +745,8 @@ function bathymetry_dataset(; source = nothing,
     # differ; a caller-provided path may be either, and its extension decides which.
     destination = if output_path === nothing
         joinpath("inputs", bathymetry_artefact(resolved))
-    elseif isdir(output_path) || isempty(splitext(output_path)[2])
+    elseif isempty(splitext(output_path)[2]) ||
+           (isdir(output_path) && lowercase(splitext(output_path)[2]) != ".zarr")
         mkpath(output_path)
         joinpath(output_path, bathymetry_artefact(resolved))
     else

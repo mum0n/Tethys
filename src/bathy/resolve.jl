@@ -181,6 +181,7 @@ function _acquire_standardized!(
     region::BathyRegion;
     force::Bool = false,
     verbose::Bool = true,
+    required_region::BathyRegion = region,
     kwargs...,
 )
     ingest_source!(
@@ -194,10 +195,10 @@ function _acquire_standardized!(
         repo, source; region = region, force = force, verbose = verbose)
     # A stored product is keyed by source, not by region. Reusing one that covers
     # a different window would answer this request with the wrong data.
-    region_contains_region(product.meta.region, region) || throw(ArgumentError(
+    region_contains_region(product.meta.region, required_region) || throw(ArgumentError(
         "Stored product $(product.meta.key) covers $(product.meta.region), not the " *
-        "requested $(region). Remove it with remove_product! or use a repository " *
-        "keyed for this region."))
+        "requested $(required_region). Remove it with remove_product! or use a " *
+        "repository keyed for this region."))
     return product
 end
 
@@ -293,19 +294,63 @@ function resolve_bathymetry(
             lat_range = (region_n[3], region_n[4])) :
         requested
 
-    product = try
-        _acquire_standardized!(
-            repo, resolved, region_n;
-            force = force, verbose = verbose,
-            path = get(paths, resolved, nothing),
-            kwargs...,
+    # A cached global :etopo product keyed by source may cover a smaller window
+    # from an earlier run. Expand to the union of both windows and re-acquire so
+    # callers requesting a wider domain succeed without shrinking the cache for
+    # existing consumers.
+    function _acquire_etopo_covering!(r::BathyRepository, reg::BathyRegion;
+                                      force_flag::Bool, verbose_flag::Bool)
+        t_reg = reg
+        eff_force = force_flag
+        if !force_flag
+            std_key = standard_key(:etopo)
+            existing_key = has_product(r, std_key) ? std_key :
+                           (has_product(r, :etopo) ? :etopo : nothing)
+            if existing_key !== nothing
+                existing_bounds = product_entry(r, existing_key).spatial_bounds
+                if !region_contains_region(existing_bounds, reg)
+                    t_reg = region_union(existing_bounds, reg)
+                    eff_force = true
+                    verbose_flag && @info(
+                        "TethysBathy: expanding cached :etopo from " *
+                        "$(existing_bounds) to $(t_reg) to cover $(reg)."
+                    )
+                end
+            end
+        end
+        # Pad the ERDDAP fetch window slightly so 15-arc-second pixel-center
+        # snapping (~0.0021 deg) never returns a box narrower than `reg`.
+        pad = 0.01
+        fetch_reg = (
+            max(-180.0, t_reg[1] - pad),
+            min(180.0, t_reg[2] + pad),
+            max(-90.0, t_reg[3] - pad),
+            min(90.0, t_reg[4] + pad),
         )
+        return _acquire_standardized!(
+            r, :etopo, fetch_reg; force = eff_force, verbose = verbose_flag,
+            required_region = t_reg)
+    end
+
+    product = try
+        if resolved === :etopo
+            _acquire_etopo_covering!(repo, region_n;
+                                     force_flag = force, verbose_flag = verbose)
+        else
+            _acquire_standardized!(
+                repo, resolved, region_n;
+                force = force, verbose = verbose,
+                path = get(paths, resolved, nothing),
+                kwargs...,
+            )
+        end
     catch err
         if resolved !== :etopo
             @warn "TethysBathy: $(resolved) could not be acquired for $(region_n); " *
                   "falling back to ETOPO 2022 global relief." exception = err
-            product = _acquire_standardized!(
-                repo, :etopo, region_n; force = false, verbose = verbose)
+            product = _acquire_etopo_covering!(repo, region_n;
+                                               force_flag = false,
+                                               verbose_flag = verbose)
         else
             rethrow(err)
         end
@@ -343,18 +388,18 @@ it unchanged when the window already contains the whole product.
 function _slice_to_region(ds::TethysDataset, region::BathyRegion)
     product_region = region_from_dataset(ds)
     region_contains_region(region, product_region) && return ds
-    sliced = slice_dataset(ds; lon = (region[1], region[2]),
-                           lat = (region[3], region[4]))
-    # `slice_dataset` snaps out-of-range bounds inward and only errors on an empty
-    # range, so a partial overlap would otherwise return a silently smaller window.
-    sliced_region = region_from_dataset(sliced)
+    # Check containment against the full product before slicing, because
+    # `slice_dataset` snaps bounds inward to pixel centres inside `region`.
     tol = 1e-9
-    covers = sliced_region[1] <= region[1] + tol && sliced_region[2] >= region[2] - tol &&
-             sliced_region[3] <= region[3] + tol && sliced_region[4] >= region[4] - tol
+    covers = product_region[1] <= region[1] + tol &&
+             product_region[2] >= region[2] - tol &&
+             product_region[3] <= region[3] + tol &&
+             product_region[4] >= region[4] - tol
     covers || throw(ArgumentError(
         "The bathymetry product spans $(product_region), which does not cover the " *
         "requested $(region); acquire or assimilate a product for this region."))
-    return sliced
+    return slice_dataset(ds; lon = (region[1], region[2]),
+                         lat = (region[3], region[4]))
 end
 
 # ==============================================================================
