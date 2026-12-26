@@ -35,7 +35,7 @@ PDFENGINE  ?= lualatex
 JULIA      ?= julia
 
 PANDOC_COMMON = --from=markdown+tex_math_dollars+tex_math_single_backslash --citeproc --bibliography=$(BIB)
-PANDOC_PDF    = $(PANDOC_COMMON) --standalone --pdf-engine=$(PDFENGINE)
+PANDOC_PDF    = $(PANDOC_COMMON) --standalone --pdf-engine=$(PDFENGINE) --syntax-highlighting=none
 PANDOC_HTML   = $(PANDOC_COMMON) --standalone --to=html5 --mathjax --embed-resources
 
 .PHONY: all figures pdf html docx epub test instantiate view clean pull push

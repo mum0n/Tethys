@@ -181,7 +181,9 @@ end
 
 Computes the BYM2 structured GMRF scaling factor from a symmetric adjacency matrix `W` by
 constructing the singular ICAR precision matrix `Q = Diagonal(row_sums) - W`
-and evaluating the geometric mean of positive eigenvalues (Riebler et al., 2016).
+and evaluating the geometric mean of the inverse positive eigenvalues
+`exp(-mean(log.(λ_i)))` for `λ_i > max(1e-12, 1e-10 * λ_max)`, which approximates
+the marginal-variance scaling factor of Riebler et al. (2016).
 Throws `ArgumentError` if `W` is not square or not symmetric.
 """
 function scaling_factor_bym2(W::AbstractMatrix)

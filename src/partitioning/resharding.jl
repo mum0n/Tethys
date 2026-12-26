@@ -91,8 +91,10 @@ the full `samples` matrix, the operator is applied to the draws and the table
 is re-summarized, which preserves skewness and multimodality. Otherwise the
 moments are transferred directly:
 \\(\\bar u_{\\mathrm{dest}} = P\\bar u_{\\mathrm{src}}\\) and
-\\(\\sigma^2_{\\mathrm{dest}} = P\\sigma^2_{\\mathrm{src}}\\) for the mean and
-variance, and the quantiles are carried by the same linear map.
+\\(\\sigma^2_{\\mathrm{dest}} = \\operatorname{diag}(P\\operatorname{Diag}(\\sigma^2_{\\mathrm{src}})P^\\top)\\)
+for the mean and variance (exact under independent source cells; use
+`mode = :samples` to propagate cross-covariances), and the quantiles are
+carried by the same linear map.
 
 A NamedTuple that is not a summary has each array field with a matching first
 dimension resharded and other fields passed through.

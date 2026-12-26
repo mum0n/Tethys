@@ -7,8 +7,8 @@ Consolidated geospatial foundation layer unifying:
 - Geodetic projections, transformations, and vector rotations via `CoordRefSystems.jl`
 - Cloud-native storage drivers (Zarr, NetCDF/NCZarr, GeoParquet) and lakehouse registries
 - Spatial and spatiotemporal domain decomposition, tessellations, and graph topologies
-
-Environmental data acquisition and assimilation live in `TethysClimateData.jl`.
+- Consolidated submodules for bathymetry (`TethysBathy`), environmental data
+  acquisition (`TethysClimateData`), and visualization (`TethysPlots`)
 
 # Design Principles
 - **Streamlined Architecture**: Cohesive single-package deployment removing inter-package

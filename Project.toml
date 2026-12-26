@@ -1,7 +1,7 @@
 name = "Tethys"
 uuid = "013929ef-fbce-4b30-8473-b78df773f4d1"
 version = "0.1.0"
-authors = ["ChoiJ "]
+authors = ["Jae S. Choi"]
 
 [deps]
 Arrow = "69666777-d1a9-59fb-9406-91d4454c9d45"

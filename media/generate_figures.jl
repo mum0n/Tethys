@@ -4,7 +4,7 @@
 # Demonstration figures for the Tethys manuscript. The script exercises the
 # spatial partitioning, graph, CRS, masking, temporal discretization, and
 # cross-mesh transfer subsystems on synthetic data and renders the results
-# through TethysPlots. All outputs are written next to this file.
+# through Tethys (consolidated TethysPlots submodule). All outputs are written next to this file.
 #
 # Usage (from the Tethys project root):
 #     julia --project=. media/generate_figures.jl
