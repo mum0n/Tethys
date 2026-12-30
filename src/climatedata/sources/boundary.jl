@@ -7,10 +7,11 @@ using NCDatasets
 import Interpolations: interpolate, extrapolate, Gridded, Linear, Flat
 using Statistics
 
-# Years spanned by the GLORYS12V1 reanalysis the boundary fetcher reads. A request outside
-# this range used to be clamped silently, which returned the nearest year's water.
+# Years spanned by the GLORYS12V1 reanalysis (`cmems_mod_glo_phy_my_0.083deg_P1M-m`).
+# As of 2026-12, the monthly dataset runs through 2026-10-01 (406 months).
 const GLORYS_MIN_YEAR = 1993
-const GLORYS_MAX_YEAR = 2020
+const GLORYS_MAX_YEAR = 2026
+const GLORYS_LATEST_MONTH = Date(2026, 10, 1)
 
 """
     _central_glorys_subset(lon, lat; year = nothing, dir = nothing) -> Union{String, Nothing}
@@ -208,11 +209,25 @@ function fetch_boundary_hydrography(source::Symbol;
             nc = isfile(nc) ? nc :
                  (with_velocities ? nothing : _central_glorys_subset(lon, lat; year = glorys_yr))
             if nc === nothing
+                req_start = "$(glorys_yr)-01-01"
+                req_end = "$(glorys_yr)-12-31"
+                if glorys_yr == Dates.year(GLORYS_LATEST_MONTH) &&
+                   Dates.month(GLORYS_LATEST_MONTH) < 12
+                    # Partial latest year: fetch the trailing 12 published months ending at
+                    # GLORYS_LATEST_MONTH so all 12 calendar months are present without
+                    # fabricating unpublished months (e.g., 2025-11..2026-10 for 2026).
+                    end_d = Dates.lastdayofmonth(GLORYS_LATEST_MONTH)
+                    start_d = Dates.firstdayofmonth(GLORYS_LATEST_MONTH - Dates.Month(11))
+                    req_start = Dates.format(start_d, "yyyy-mm-dd")
+                    req_end = Dates.format(end_d, "yyyy-mm-dd")
+                    @info "GLORYS12V1 $(glorys_yr) is published through $(GLORYS_LATEST_MONTH); " *
+                          "fetching trailing 12-month window $(req_start)..$(req_end) so all 12 calendar months are represented."
+                end
                 verbose && println("Fetching GLORYS12V1 boundary subset for " *
-                                   "$(glorys_yr) (Copernicus Marine)...")
+                                   "$(glorys_yr) ($(req_start)..$(req_end), Copernicus Marine)...")
                 Copernicus.fetch_copernicus_physics_subset(
                     lon_range = lon_range, lat_range = lat_range,
-                    start_date = "$(glorys_yr)-01-01", end_date = "$(glorys_yr)-12-31",
+                    start_date = req_start, end_date = req_end,
                     output_path = replace(p, ".zarr" => ".nc"),
                     dataset_id = "cmems_mod_glo_phy_my_0.083deg_P1M-m",
                     with_velocities = with_velocities

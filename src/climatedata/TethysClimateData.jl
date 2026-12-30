@@ -55,6 +55,7 @@ include("sources/storage.jl")
 include("sources/coastline.jl")
 include("sources/bathymetry.jl")
 include("sources/biodata.jl")
+include("sources/cioos_erddap.jl")
 include("sources/bundled_coastline.jl")
 include("sources/winds.jl")
 include("sources/woa23.jl")
@@ -175,6 +176,17 @@ export
     build_boundary_velocity_interpolators,
     extract_grid_coordinates,
     RegionalCubeConfig, load_cube_config, standard_ocean_depths,
-    assimilate_regional_cube
+    assimilate_regional_cube,
+
+    # CIOOS Atlantic ERDDAP CTD & mooring observations
+    CIOOS_ERDDAP_BASE_URL, CIOOS_DATASETS, OBSERVATION_SOURCE_PRIORITY,
+    seawater_freezing_point, pressure_to_depth_m,
+    cioos_tabledap_url, cioos_raw_dir,
+    fetch_cioos_erddap_year, fetch_cioos_erddap,
+    clean_cioos_observations, despike_mooring_series,
+    aggregate_mooring_observations, thin_profile_observations,
+    extract_bottom_from_profiles, deduplicate_observations,
+    apply_source_bias_correction!,
+    load_cleaned_legacy_bottom_temperature, build_tethysflow_observation_store
 
 end # module TethysClimateData
