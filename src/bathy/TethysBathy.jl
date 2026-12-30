@@ -172,7 +172,7 @@ export
 
     # Consumer resolution
     tier_rank, resolve_bathymetry, resolve_bathymetry_field, resolve_coastline,
-    bundled_coastline, high_resolution_coverage, source_covers,
+    bundled_coastline, high_resolution_coverage, source_covers, source_overlap,
     is_high_resolution_source, NATIVE_NWA_RESOLUTION_DEG,
 
     # Terrain derivatives

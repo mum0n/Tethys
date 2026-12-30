@@ -597,6 +597,40 @@ end
 
         empty_repo = BathyRepository(root = mktempdir())
         @test_throws ArgumentError resolve_coastline(repo = empty_repo)
+
+        # Partial-overlap compositing: :nwa covers lat [40, 64] while request spans
+        # [39, 42]; :nwa supplies cells in [40, 42] and :etopo supplements [39, 40).
+        comp_repo = BathyRepository(root = mktempdir())
+        et_lon = collect(range(-65.0, -63.0; length = 5))
+        et_lat = collect(range(39.0, 42.0; length = 7))
+        et_ds = elevation_dataset(fill(-2000.0, 5, 7), et_lon, et_lat)
+        store_product!(comp_repo, BathyProduct(
+            BathyProductMeta(
+                key = :etopo_standardized, source = :etopo, kind = :gridded,
+                region = (-65.0, -63.0, 39.0, 42.0), tier = :processed,
+                variables = ["elevation"], resolution_deg = 0.5,
+            ), et_ds); priority = 10)
+        nwa_lat = collect(range(40.0, 42.0; length = 5))
+        nwa_ds = elevation_dataset(fill(-150.0, 5, 5), et_lon, nwa_lat)
+        store_product!(comp_repo, BathyProduct(
+            BathyProductMeta(
+                key = :nwa_standardized, source = :nwa, kind = :gridded,
+                region = (-65.0, -63.0, 40.0, 42.0), tier = :processed,
+                variables = ["elevation"], resolution_deg = 0.5,
+            ), nwa_ds); priority = 100)
+
+        @test source_overlap(:nwa, (-65.0, -63.0, 39.0, 42.0)) == (-65.0, -63.0, 40.0, 42.0)
+        @test source_overlap(:nwa, (-120.0, -110.0, 30.0, 35.0)) === nothing
+        comp = resolve_bathymetry(
+            region = (-65.0, -63.0, 39.0, 42.0), source = :nwa,
+            repo = comp_repo, resolution_deg = 0.5, verbose = false)
+        @test comp.attrs["supplemented_by"] == "etopo"
+        @test comp.attrs["source"] == "nwa+etopo"
+        ce, _, clat = dataset_elevation(comp)
+        idx_south = findfirst(<(40.0), clat)
+        idx_north = findfirst(>(40.5), clat)
+        @test ce[3, idx_south] ≈ -2000.0
+        @test ce[3, idx_north] ≈ -150.0
     end
 
     @testset "Legacy migration and deduplication" begin

@@ -152,6 +152,7 @@ function standardize_product!(
     repo::BathyRepository,
     source;
     force::Bool = false,
+    force_ingest::Bool = force,
     varname::AbstractString = "elevation",
     region::Union{Nothing, BathyRegion} = nothing,
     path::Union{Nothing, AbstractString} = nothing,
@@ -165,14 +166,14 @@ function standardize_product!(
     end
 
     raw_key = src.key
-    raw = if !force && has_product(repo, raw_key)
+    raw = if !force_ingest && has_product(repo, raw_key)
         load_product(repo, raw_key)
     else
         region === nothing && throw(ArgumentError(
             "Raw product $(raw_key) is not stored. Ingest it first with " *
             "ingest_source!(repo, $(repr(src.key)); region = <region>) or pass " *
             "a region to standardize_product!."))
-        ingest_source!(repo, src.key; region = region, force = force,
+        ingest_source!(repo, src.key; region = region, force = force_ingest,
                        path = path, resolution = resolution, verbose = verbose)
     end
 
